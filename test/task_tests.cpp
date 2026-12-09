@@ -32,11 +32,32 @@ TEST_CASE("task<void>.await_ready() returns true when task does not suspend")
 
 namespace
 {
+    // task<T> does not own its coroutine frame, so a test whose coroutine never resumes destroys the frame when this
+    // goes out of scope.
+    struct suspended_coroutine final
+    {
+        suspended_coroutine() = default;
+        suspended_coroutine(const suspended_coroutine&) = delete;
+        suspended_coroutine& operator=(const suspended_coroutine&) = delete;
+
+        ~suspended_coroutine()
+        {
+            if (handle)
+            {
+                handle.destroy();
+            }
+        }
+
+        std::coroutine_handle<> handle;
+    };
+
     struct never_ready_awaitable_void final
     {
+        suspended_coroutine& suspended;
+
         [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
 
-        constexpr void await_suspend(std::coroutine_handle<>) const noexcept {}
+        void await_suspend(std::coroutine_handle<> handle) const noexcept { suspended.handle = handle; }
 
         void await_resume() const
         {
@@ -55,7 +76,8 @@ namespace
 TEST_CASE("task<void>.await_ready() returns false when task suspends")
 {
     // Arrange
-    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{}) };
+    suspended_coroutine frame{};
+    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{ frame }) };
 
     // Act
     bool ready{ task.await_ready() };
@@ -67,7 +89,8 @@ TEST_CASE("task<void>.await_ready() returns false when task suspends")
 TEST_CASE("task<void>.await_suspend() returns true when task is suspended")
 {
     // Arrange
-    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{}) };
+    suspended_coroutine frame{};
+    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{ frame }) };
     std::noop_coroutine_handle handle{ std::noop_coroutine() };
 
     // Act
@@ -103,11 +126,12 @@ namespace
 TEST_CASE("task<void>.await_suspend() does not run continuation when task is suspended")
 {
     // Arrange
+    suspended_coroutine frame{};
     async::details::atomic_acq_rel<bool> run{ false };
     auto continuation = [&run]() { run = true; };
 
     // Act
-    async::task<void> task{ task_void_co_await_then(never_ready_awaitable_void{}, continuation) };
+    async::task<void> task{ task_void_co_await_then(never_ready_awaitable_void{ frame }, continuation) };
 
     // Assert
     REQUIRE(!run);
@@ -247,7 +271,8 @@ TEST_CASE("task<void>.await_suspend() does not run continuation before leaving c
 TEST_CASE("task<void>.await_suspend() throws if another continuation is present")
 {
     // Arrange
-    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{}) };
+    suspended_coroutine frame{};
+    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{ frame }) };
     std::noop_coroutine_handle firstHandle{ std::noop_coroutine() };
 
     if (task.await_ready())
@@ -289,7 +314,8 @@ TEST_CASE("task<void>.await_resume() throws when task throws")
 TEST_CASE("task<void>.await_resume() throws when called before completion")
 {
     // Arrange
-    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{}) };
+    suspended_coroutine frame{};
+    async::task<void> task{ task_void_co_await(never_ready_awaitable_void{ frame }) };
 
     if (task.await_ready())
     {
@@ -345,9 +371,11 @@ namespace
     template <typename T>
     struct never_ready_awaitable_value final
     {
+        suspended_coroutine& suspended;
+
         [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
 
-        constexpr void await_suspend(std::coroutine_handle<>) const noexcept {}
+        void await_suspend(std::coroutine_handle<> handle) const noexcept { suspended.handle = handle; }
 
         [[nodiscard]] T await_resume() const
         {
@@ -366,7 +394,8 @@ namespace
 TEST_CASE("task<T>.await_ready() returns false when task suspends")
 {
     // Arrange
-    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{}) };
+    suspended_coroutine frame{};
+    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{ frame }) };
 
     // Act
     bool ready{ task.await_ready() };
@@ -378,7 +407,8 @@ TEST_CASE("task<T>.await_ready() returns false when task suspends")
 TEST_CASE("task<T>.await_suspend() returns true when task is suspended")
 {
     // Arrange
-    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{}) };
+    suspended_coroutine frame{};
+    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{ frame }) };
     std::noop_coroutine_handle handle{ std::noop_coroutine() };
 
     // Act
@@ -416,12 +446,14 @@ namespace
 TEST_CASE("task<T>.await_suspend() does not run continuation when task is suspended")
 {
     // Arrange
+    suspended_coroutine frame{};
     async::details::atomic_acq_rel<bool> run{ false };
     auto continuation = [&run]() { run = true; };
     constexpr int unusedValue{ 123 };
 
     // Act
-    async::task<int> task{ task_value_co_await_then(never_ready_awaitable_void{}, continuation, unusedValue) };
+    async::task<int> task{ task_value_co_await_then(
+        never_ready_awaitable_void{ frame }, continuation, unusedValue) };
 
     // Assert
     REQUIRE(!run);
@@ -487,7 +519,8 @@ TEST_CASE("task<T>.await_suspend() does not run continuation before leaving coro
 TEST_CASE("task<T>.await_suspend() throws if another continuation is present")
 {
     // Arrange
-    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{}) };
+    suspended_coroutine frame{};
+    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{ frame }) };
     std::noop_coroutine_handle firstHandle{ std::noop_coroutine() };
 
     if (task.await_ready())
@@ -533,7 +566,8 @@ TEST_CASE("task<T>.await_resume() throws when coroutine throws")
 TEST_CASE("task<T>.await_resume() throws when called before completion")
 {
     // Arrange
-    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{}) };
+    suspended_coroutine frame{};
+    async::task<int> task{ task_value_co_return_co_await(never_ready_awaitable_value<int>{ frame }) };
 
     if (task.await_ready())
     {
@@ -583,7 +617,8 @@ TEST_CASE("task<T&>.await_ready() returns true when task does not suspend")
 TEST_CASE("task<T&>.await_ready() returns false when task suspends")
 {
     // Arrange
-    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{}) };
+    suspended_coroutine frame{};
+    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{ frame }) };
 
     // Act
     bool ready{ task.await_ready() };
@@ -595,7 +630,8 @@ TEST_CASE("task<T&>.await_ready() returns false when task suspends")
 TEST_CASE("task<T&>.await_suspend() returns true when task is suspended")
 {
     // Arrange
-    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{}) };
+    suspended_coroutine frame{};
+    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{ frame }) };
     std::noop_coroutine_handle handle{ std::noop_coroutine() };
 
     // Act
@@ -623,6 +659,7 @@ TEST_CASE("task<T&>.await_suspend() returns false when task is not suspended")
 TEST_CASE("task<T&>.await_suspend() does not run continuation when task is suspended")
 {
     // Arrange
+    suspended_coroutine frame{};
     async::details::atomic_acq_rel<bool> run{ false };
     auto continuation = [&run]() { run = true; };
     int unusedStorage{ 123 };
@@ -630,7 +667,7 @@ TEST_CASE("task<T&>.await_suspend() does not run continuation when task is suspe
 
     // Act
     async::task<int&> task{ task_value_co_await_then<never_ready_awaitable_void, decltype(continuation), int&>(
-        never_ready_awaitable_void{}, continuation, unusedValue) };
+        never_ready_awaitable_void{ frame }, continuation, unusedValue) };
 
     // Assert
     REQUIRE(!run);
@@ -685,7 +722,8 @@ TEST_CASE("task<T&>.await_suspend() does not run continuation before leaving cor
 TEST_CASE("task<T&>.await_suspend() throws if another continuation is present")
 {
     // Arrange
-    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{}) };
+    suspended_coroutine frame{};
+    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{ frame }) };
     std::noop_coroutine_handle firstHandle{ std::noop_coroutine() };
 
     if (task.await_ready())
@@ -732,7 +770,8 @@ TEST_CASE("task<T&>.await_resume() throws when coroutine throws")
 TEST_CASE("task<T&>.await_resume() throws when called before completion")
 {
     // Arrange
-    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{}) };
+    suspended_coroutine frame{};
+    async::task<int&> task{ task_value_co_return_co_await(never_ready_awaitable_value<int&>{ frame }) };
 
     if (task.await_ready())
     {
