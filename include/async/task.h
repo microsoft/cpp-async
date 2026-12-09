@@ -12,6 +12,7 @@
 #include <version>
 #include "atomic_acq_rel.h"
 #include "awaitable_result.h"
+#include "unobserved_exception_handler.h"
 
 namespace async::details
 {
@@ -25,6 +26,20 @@ namespace async::details
     {
         atomic_acq_rel<void*> stateOrCompletion;
         awaitable_result<T> result;
+
+        ~task_state() noexcept
+        {
+            // Only await_resume moves the state to done, so an exception still here was never observed.
+            if (!is_done())
+            {
+                const std::exception_ptr exception{ result.exception() };
+
+                if (exception)
+                {
+                    report_unobserved_exception(exception);
+                }
+            }
+        }
 
         static std::shared_ptr<task_state> create_shared()
         {
@@ -280,6 +295,10 @@ namespace async::details
             {
                 state->result.set_exception(std::current_exception());
             }
+            else
+            {
+                report_unobserved_exception(std::current_exception());
+            }
         }
 
         void return_value(T value) const noexcept
@@ -317,6 +336,10 @@ namespace async::details
             if (state)
             {
                 state->result = awaitable_result<void>{ std::current_exception() };
+            }
+            else
+            {
+                report_unobserved_exception(std::current_exception());
             }
         }
 

@@ -87,6 +87,12 @@ namespace async
             m_storageType = result_union_type::exception;
         }
 
+        // The stored exception, or an empty exception_ptr if none is stored. Doesn't consume the result.
+        [[nodiscard]] std::exception_ptr exception() const noexcept
+        {
+            return m_storageType == result_union_type::exception ? m_storage.exception : std::exception_ptr{};
+        }
+
     private:
         // A union (result_union below) may not contain a reference type.
         // Wrap the possible reference type in a struct, which may contain a reference type.
@@ -153,6 +159,9 @@ namespace async
         constexpr void set_value() const noexcept {};
 
         void set_exception(const std::exception_ptr& exception) noexcept { m_exception = exception; }
+
+        // The stored exception, or an empty exception_ptr if none is stored. Doesn't consume the result.
+        [[nodiscard]] std::exception_ptr exception() const noexcept { return m_exception; }
 
     private:
         std::exception_ptr m_exception{};

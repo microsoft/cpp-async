@@ -83,5 +83,8 @@
     <ClInclude Include="awaitable_void.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="unobserved_exception_handler_spy.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

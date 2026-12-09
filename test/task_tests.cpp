@@ -6,12 +6,14 @@
 #include <string_view>
 #include <utility>
 #include <catch2/catch.hpp>
+#include "async/awaitable_get.h"
 #include "async/task.h"
 #include "async/event_signal.h"
 #include "awaitable_value_throws.h"
 #include "awaitable_void_throws.h"
 #include "callback_thread.h"
 #include "no_default_constructor_move_only.h"
+#include "unobserved_exception_handler_spy.h"
 
 namespace
 {
@@ -817,4 +819,185 @@ TEST_CASE("task<T!has_default_ctor>.await_resume() returns co_returned value")
 
     // Assert
     REQUIRE(expected == actual.get());
+}
+
+namespace
+{
+    void first_unobserved_exception_handler(std::exception_ptr) noexcept {}
+
+    void second_unobserved_exception_handler(std::exception_ptr) noexcept {}
+}
+
+TEST_CASE("set_unobserved_exception_handler() returns the previous handler")
+{
+    // Arrange
+    async::unobserved_exception_handler original{ async::set_unobserved_exception_handler(
+        &first_unobserved_exception_handler) };
+
+    // Act
+    async::unobserved_exception_handler previous{ async::set_unobserved_exception_handler(
+        &second_unobserved_exception_handler) };
+    async::unobserved_exception_handler current{ async::get_unobserved_exception_handler() };
+    async::set_unobserved_exception_handler(original);
+
+    // Assert
+    REQUIRE(previous == &first_unobserved_exception_handler);
+    REQUIRE(current == &second_unobserved_exception_handler);
+}
+
+TEST_CASE("task<T> drops an unobserved exception when no unobserved exception handler is set")
+{
+    // Arrange
+    if (async::get_unobserved_exception_handler() != nullptr)
+    {
+        throw std::runtime_error{ "Precondition failed." };
+    }
+
+    std::exception_ptr exception{ std::make_exception_ptr(std::runtime_error{ "" }) };
+
+    // Act & Assert
+    REQUIRE_NOTHROW([&exception]()
+        { async::task<int> task{ task_value_co_return_co_await(awaitable_value_throws<int>{ exception }) }; }());
+}
+
+TEST_CASE("task<T> calls the unobserved exception handler when destroyed with an exception that was never awaited")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+    std::runtime_error expected{ "expected" };
+
+    // Act
+    {
+        async::task<int> task{ task_value_co_return_co_await(
+            awaitable_value_throws<int>{ std::make_exception_ptr(expected) }) };
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 1);
+    REQUIRE_THROWS_MATCHES(
+        std::rethrow_exception(spy.exception()), std::runtime_error, Catch::Matchers::Message(expected.what()));
+}
+
+TEST_CASE("task<void> calls the unobserved exception handler when destroyed with an exception that was never awaited")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+    std::runtime_error expected{ "expected" };
+
+    // Act
+    {
+        async::task<void> task{ task_void_co_await(awaitable_void_throws{ std::make_exception_ptr(expected) }) };
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 1);
+    REQUIRE_THROWS_MATCHES(
+        std::rethrow_exception(spy.exception()), std::runtime_error, Catch::Matchers::Message(expected.what()));
+}
+
+namespace
+{
+    template <typename T>
+    async::task<T> task_value_co_await_capture_handle_then_throw(
+        std::coroutine_handle<>& handle, std::exception_ptr exception)
+    {
+        co_await capture_handle_awaitable_void{ handle };
+        co_return co_await awaitable_value_throws<T>{ exception };
+    }
+
+    async::task<void> task_void_co_await_capture_handle_then_throw(
+        std::coroutine_handle<>& handle, std::exception_ptr exception)
+    {
+        co_await capture_handle_awaitable_void{ handle };
+        co_await awaitable_void_throws{ exception };
+    }
+}
+
+TEST_CASE("task<T> calls the unobserved exception handler when its coroutine throws after the task is destroyed")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+    std::runtime_error expected{ "expected" };
+    std::coroutine_handle<> suspended{};
+
+    {
+        async::task<int> task{ task_value_co_await_capture_handle_then_throw<int>(
+            suspended, std::make_exception_ptr(expected)) };
+    }
+
+    // Act
+    std::exchange(suspended, {}).resume();
+
+    // Assert
+    REQUIRE(spy.calls() == 1);
+    REQUIRE_THROWS_MATCHES(
+        std::rethrow_exception(spy.exception()), std::runtime_error, Catch::Matchers::Message(expected.what()));
+}
+
+TEST_CASE("task<void> calls the unobserved exception handler when its coroutine throws after the task is destroyed")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+    std::runtime_error expected{ "expected" };
+    std::coroutine_handle<> suspended{};
+
+    {
+        async::task<void> task{ task_void_co_await_capture_handle_then_throw(
+            suspended, std::make_exception_ptr(expected)) };
+    }
+
+    // Act
+    std::exchange(suspended, {}).resume();
+
+    // Assert
+    REQUIRE(spy.calls() == 1);
+    REQUIRE_THROWS_MATCHES(
+        std::rethrow_exception(spy.exception()), std::runtime_error, Catch::Matchers::Message(expected.what()));
+}
+
+TEST_CASE("task<T> does not call the unobserved exception handler when its exception is awaited")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+
+    // Act
+    {
+        async::task<int> task{ task_value_co_return_co_await(
+            awaitable_value_throws<int>{ std::make_exception_ptr(std::runtime_error{ "" }) }) };
+        REQUIRE_THROWS_AS(task.await_resume(), std::runtime_error);
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 0);
+}
+
+TEST_CASE("task<T> does not call the unobserved exception handler when awaitable_get() observes its exception")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+
+    // Act
+    {
+        async::task<int> task{ task_value_co_return_co_await(
+            awaitable_value_throws<int>{ std::make_exception_ptr(std::runtime_error{ "" }) }) };
+        REQUIRE_THROWS_AS(async::awaitable_get(task), std::runtime_error);
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 0);
+}
+
+TEST_CASE("task<T> does not call the unobserved exception handler when it completes successfully")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+    constexpr int unusedValue{ 123 };
+
+    // Act
+    {
+        async::task<int> task{ task_value_co_return(unusedValue) };
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 0);
 }

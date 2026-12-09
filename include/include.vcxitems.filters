@@ -36,5 +36,8 @@
     <ClInclude Include="$(MSBuildThisFileDirectory)async\task_canceled.h">
       <Filter>async</Filter>
     </ClInclude>
+    <ClInclude Include="$(MSBuildThisFileDirectory)async\unobserved_exception_handler.h">
+      <Filter>async</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

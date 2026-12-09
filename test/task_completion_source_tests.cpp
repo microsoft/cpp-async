@@ -6,6 +6,7 @@
 #include "async/task.h"
 #include "no_default_constructor_move_only.h"
 #include "simplejthread.h"
+#include "unobserved_exception_handler_spy.h"
 
 TEST_CASE("task_completion_source<void>.task() starts as not ready")
 {
@@ -1224,6 +1225,26 @@ TEST_CASE("task_completion_source<T>.set_exception() throws if called a second t
     // Act & Assert
     REQUIRE_THROWS_MATCHES(promise.set_exception(exception), std::runtime_error,
         Catch::Matchers::Message("The task_completion_source<T> has already been completed."));
+}
+
+TEST_CASE("task_completion_source<T>.set_exception() calls the unobserved exception handler when its task is never "
+          "awaited")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+    std::runtime_error expected{ "expected" };
+
+    // Act
+    {
+        async::task_completion_source<int> promise{};
+        async::task<int> task{ promise.task() };
+        promise.set_exception(std::make_exception_ptr(expected));
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 1);
+    REQUIRE_THROWS_MATCHES(
+        std::rethrow_exception(spy.exception()), std::runtime_error, Catch::Matchers::Message(expected.what()));
 }
 
 TEST_CASE("task_completion_source<T>.try_set_exception() returns false if the exception_ptr is empty")

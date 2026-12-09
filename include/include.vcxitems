@@ -24,5 +24,6 @@
     <ClInclude Include="$(MSBuildThisFileDirectory)async\task_canceled.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)async\task_completion_source.h" />
     <ClInclude Include="$(MSBuildThisFileDirectory)async\to_future.h" />
+    <ClInclude Include="$(MSBuildThisFileDirectory)async\unobserved_exception_handler.h" />
   </ItemGroup>
 </Project>

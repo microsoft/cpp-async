@@ -127,7 +127,8 @@ of any code that would resume after the task completes by destructing the task. 
 task's coroutine from running, just any continuation that would run after the task's coroutine completes.) As a result,
 an exception thrown from a task will be ignored if no caller consumes the task's result. (A caller can avoid this
 behavior by consuming the task's result and handling the exception differently; for example by co_awaiting the task from
-another coroutine and calling std::terminate when it throws.)
+another coroutine and calling std::terminate when it throws.) To log or crash on such exceptions instead, set a handler;
+see set_unobserved_exception_handler() below.
 
 Internally, task<T> destroys the coroutine frame as soon as the coroutine completes; it does not wait until the task has
 destructed (which would only be after executing any code that will run next). Both options here involve tradeoffs; the
@@ -323,6 +324,37 @@ int main()
 {
     std::string text{ read_file_future().get() };
     printf("%s\n", text.c_str());
+}
+```
+
+# set_unobserved_exception_handler()
+
+By default, an exception from a task that nothing awaits is dropped. This function, declared in
+async/unobserved_exception_handler.h (included by async/task.h), sets a global handler for such exceptions, in the style
+of std::set_terminate; it returns the previous handler, and get_unobserved_exception_handler() returns the current one.
+The default handler is nullptr, which keeps the default behavior.
+
+The handler is called with the exception:
+* when the last reference to a task's result (the last copy of the task, and its task_completion_source if any) is
+  destroyed while the result holds an exception that was never retrieved (by co_await, await_resume, awaitable_get,
+  awaitable_then or to_future); or
+* when a task's coroutine throws after every copy of its task has been destroyed.
+
+It runs on whichever thread drops the last reference or runs the coroutine, and is called at most once per exception.
+It must not throw (it's noexcept); it can log, or call std::terminate. The handler is stored in an inline variable, so
+on Windows each DLL or EXE that includes the header has its own handler.
+
+Example usage:
+```c++
+void crash_on_unobserved_exception(std::exception_ptr) noexcept
+{
+    std::terminate();
+}
+
+int main()
+{
+    async::set_unobserved_exception_handler(crash_on_unobserved_exception);
+    /* start tasks */
 }
 ```
 

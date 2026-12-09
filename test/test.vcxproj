@@ -191,6 +191,7 @@
     <ClInclude Include="callback_thread.h" />
     <ClInclude Include="no_default_constructor_move_only.h" />
     <ClInclude Include="simplejthread.h" />
+    <ClInclude Include="unobserved_exception_handler_spy.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="..\vcpkg.targets" />
