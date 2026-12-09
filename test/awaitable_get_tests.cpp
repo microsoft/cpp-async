@@ -5,10 +5,8 @@
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
-#include <cstdlib>
 #include <exception>
 #include <memory>
-#include <new>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -20,6 +18,7 @@
 #include "async/atomic_acq_rel.h"
 #include "async/task.h"
 #include "async/task_completion_source.h"
+#include "allocation_counter.h"
 #include "awaitable_reference_value.h"
 #include "awaitable_value.h"
 #include "awaitable_value_member_operator_co_await.h"
@@ -32,54 +31,6 @@
 #include "callback_thread.h"
 #include "no_default_constructor_move_only.h"
 #include "simplejthread.h"
-
-// The build defines CPP_ASYNC_TEST_COUNT_ALLOCATIONS only without sanitizers, whose runtimes replace these functions.
-#if defined(CPP_ASYNC_TEST_COUNT_ALLOCATIONS) && defined(__cpp_lib_atomic_wait)
-// Replace the global allocation functions to count this thread's heap allocations, so the tests can check that
-// awaitable_get of a task<T> waits on the task itself rather than allocating a coroutine frame.
-namespace
-{
-    thread_local std::size_t t_allocationCount{};
-
-    void* counted_allocate(std::size_t size) noexcept
-    {
-        ++t_allocationCount;
-        return std::malloc(size == 0 ? 1 : size);
-    }
-
-    void* counted_allocate_or_throw(std::size_t size)
-    {
-        void* allocation{ counted_allocate(size) };
-
-        if (allocation == nullptr)
-        {
-            throw std::bad_alloc{};
-        }
-
-        return allocation;
-    }
-}
-
-void* operator new(std::size_t size) { return counted_allocate_or_throw(size); }
-
-void* operator new[](std::size_t size) { return counted_allocate_or_throw(size); }
-
-void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return counted_allocate(size); }
-
-void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return counted_allocate(size); }
-
-void operator delete(void* allocation) noexcept { std::free(allocation); }
-
-void operator delete[](void* allocation) noexcept { std::free(allocation); }
-
-void operator delete(void* allocation, std::size_t) noexcept { std::free(allocation); }
-
-void operator delete[](void* allocation, std::size_t) noexcept { std::free(allocation); }
-
-void operator delete(void* allocation, const std::nothrow_t&) noexcept { std::free(allocation); }
-
-void operator delete[](void* allocation, const std::nothrow_t&) noexcept { std::free(allocation); }
-#endif
 
 TEST_CASE("awaitable_get<void> waits until resume from suspension")
 {
@@ -274,13 +225,13 @@ TEST_CASE("awaitable_get<T> of a completed task<T> does not allocate")
     async::task_completion_source<int> promise{};
     async::task<int> task{ promise.task() };
     promise.set_value(expected);
-    const std::size_t allocationsBefore{ t_allocationCount };
+    const std::size_t allocationsBefore{ this_thread_allocation_count() };
 
     // Act
     int actual{ async::awaitable_get(task) };
 
     // Assert
-    const std::size_t allocations{ t_allocationCount - allocationsBefore };
+    const std::size_t allocations{ this_thread_allocation_count() - allocationsBefore };
     REQUIRE(allocations == 0);
     REQUIRE(expected == actual);
 }
@@ -294,13 +245,13 @@ TEST_CASE("awaitable_get<void> of a task<void> completed later does not allocate
         std::this_thread::sleep_for(completeLaterDelay);
         promise.set_value();
     } };
-    const std::size_t allocationsBefore{ t_allocationCount };
+    const std::size_t allocationsBefore{ this_thread_allocation_count() };
 
     // Act
     async::awaitable_get(task);
 
     // Assert
-    const std::size_t allocations{ t_allocationCount - allocationsBefore };
+    const std::size_t allocations{ this_thread_allocation_count() - allocationsBefore };
     REQUIRE(allocations == 0);
 }
 #endif

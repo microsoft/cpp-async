@@ -135,6 +135,22 @@ destructed (which would only be after executing any code that will run next). Bo
 alternative would avoid the need for an internal heap allocation when creating the task at the expense of keeping
 (potentially large) coroutine frame memory in use longer.
 
+By default, a coroutine awaiting a task<T> resumes inline, on whichever thread completes the task. To choose where it
+resumes instead, co_await task.resume_on(scheduler), where a scheduler is any type with a post(std::coroutine_handle<>)
+member function that arranges for the handle to be resumed later. It gives the same result, and throws the same
+exceptions, as co_await task, but always resumes the awaiting coroutine by calling scheduler.post, even if the task has
+already completed; it posts exactly once, and nothing else resumes it inline. It doesn't allocate. The awaitable keeps a
+reference to the scheduler, which must outlive the co_await and any post call in progress (the resumed coroutine may
+finish, and destroy the scheduler, before post returns). If post throws, resume_on calls std::terminate.
+
+```c++
+inline async::task<void> update_ui_async(ui_thread_scheduler& uiThread)
+{
+    std::string text{ co_await read_async().resume_on(uiThread) };
+    /* runs on the UI thread, wherever read_async completed */
+}
+```
+
 Example usage:
 ```c++
 inline async::task<void> do_async()
@@ -263,15 +279,17 @@ overloads return false, and task() calls std::terminate.
 
 By design, completing the task (set_value, set_exception, try_set_value or try_set_exception) resumes a coroutine
 awaiting it inline, on the completing thread, before the call returns; the coroutine runs until it next suspends. That
-includes running under any lock the completing code holds. To resume the coroutine elsewhere, either copy the source
-out while holding the lock, unlock, and then complete the copy; or construct the source with a scheduler
-(task_completion_source<int> promise{ scheduler };), where a scheduler is any type with a post(std::coroutine_handle<>)
-member function that arranges for the handle to be resumed later. Then set_value, set_exception, try_set_value and
-try_set_exception on it and all its copies complete the task as usual, but if a coroutine is awaiting it, they call
-scheduler.post with it instead of resuming it. If no coroutine is awaiting yet, they post nothing, and a later co_await
-doesn't suspend. The source keeps a reference to the scheduler, which must outlive the completion and any post call in
-progress. (The coroutine may run, finish, and destroy the scheduler before post returns.) If post throws, they call
-std::terminate.
+includes running under any lock the completing code holds. To resume the coroutine elsewhere, the awaiting coroutine can
+co_await task.resume_on(scheduler) (see task<T> above), which then posts it however the task is completed, even when
+the source was constructed with a scheduler (only resume_on's scheduler posts it then). Otherwise, the completing code
+can either copy the source out while holding the lock, unlock, and then complete the copy; or construct the source
+with a scheduler (task_completion_source<int> promise{ scheduler };), where a scheduler is any type with a
+post(std::coroutine_handle<>) member function that arranges for the handle to be resumed later. Then set_value,
+set_exception, try_set_value and try_set_exception on it and all its copies complete the task as usual, but if a
+coroutine is awaiting it, they call scheduler.post with it instead of resuming it. If no coroutine is awaiting yet, they
+post nothing, and a later co_await doesn't suspend. The source keeps a reference to the scheduler, which must outlive
+the completion and any post call in progress. (The coroutine may run, finish, and destroy the scheduler before post
+returns.) If post throws, they call std::terminate.
 
 When the awaiting coroutine is posted, set_value and set_exception never rethrow an exception from it, and the
 completionException parameter of the try_set_* overloads is left empty. A source constructed with a scheduler (and each

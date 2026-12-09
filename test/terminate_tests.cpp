@@ -61,6 +61,28 @@ namespace
         async::task_completion_source<void> moved{ std::move(source) };
         std::ignore = source.task();
     }
+
+    async::task<void> co_await_void_resume_on(async::task<void> awaitable, throwing_scheduler& scheduler)
+    {
+        co_await awaitable.resume_on(scheduler);
+    }
+
+    void task_resume_on_post_throws_when_task_completes()
+    {
+        async::task_completion_source<void> source{};
+        throwing_scheduler scheduler{};
+        co_await_void_resume_on(source.task(), scheduler);
+        std::exception_ptr completionException{};
+        std::ignore = source.try_set_value(completionException);
+    }
+
+    void task_resume_on_post_throws_when_task_already_completed()
+    {
+        async::task_completion_source<void> source{};
+        source.set_value();
+        throwing_scheduler scheduler{};
+        co_await_void_resume_on(source.task(), scheduler);
+    }
 }
 
 int main(int argc, char* argv[])
@@ -91,6 +113,14 @@ int main(int argc, char* argv[])
         else if (scenario == "task_completion_source_task_on_moved_from_source")
         {
             task_completion_source_task_on_moved_from_source();
+        }
+        else if (scenario == "task_resume_on_post_throws_when_task_completes")
+        {
+            task_resume_on_post_throws_when_task_completes();
+        }
+        else if (scenario == "task_resume_on_post_throws_when_task_already_completed")
+        {
+            task_resume_on_post_throws_when_task_already_completed();
         }
         else
         {

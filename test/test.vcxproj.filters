@@ -42,8 +42,14 @@
     <ClCompile Include="task_canceled_tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="allocation_counter.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="allocation_counter.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="awaitable_reference_value.h">
       <Filter>Header Files</Filter>
     </ClInclude>

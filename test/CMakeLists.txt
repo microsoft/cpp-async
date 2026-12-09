@@ -42,6 +42,7 @@ else()
 endif()
 
 add_executable(cpp-async-tests
+    allocation_counter.cpp
     atomic_acq_rel_tests.cpp
     awaitable_get_tests.cpp
     awaitable_result_tests.cpp
@@ -66,7 +67,9 @@ foreach(scenario IN ITEMS
         awaitable_then_continuation_throws_after_synchronous_completion
         awaitable_then_continuation_throws_after_asynchronous_completion
         task_completion_source_constructor_scheduler_post_throws
-        task_completion_source_task_on_moved_from_source)
+        task_completion_source_task_on_moved_from_source
+        task_resume_on_post_throws_when_task_completes
+        task_resume_on_post_throws_when_task_already_completed)
     add_test(NAME terminate.${scenario} COMMAND cpp-async-terminate-tests ${scenario})
 endforeach()
 

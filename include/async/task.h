@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <coroutine>
+#include <cstddef>
 #include <exception>
 #include <memory>
 #include <stdexcept>
@@ -77,10 +78,28 @@ namespace async::details
     struct task_waiter;
 
     template <typename T>
+    struct task_resume_on;
+
+    template <typename T>
+    struct task_resume_on_awaiter;
+
+    // What task<T>::resume_on stores as the task's continuation: post handle through scheduler rather than resume it.
+    // It's a member of the awaiter, which lives in the awaiting coroutine's frame, so storing it doesn't allocate.
+    struct posted_continuation final
+    {
+        std::coroutine_handle<> handle;
+        scheduler_ref scheduler;
+    };
+
+    template <typename T>
     struct task_state final
     {
         atomic_acq_rel<void*> stateOrCompletion;
         awaitable_result<T> result;
+
+        // Set by task<T>::resume_on while the state word is posting_state, and read by mark_ready only after it sees
+        // posted_state, so the state word's release and acquire order the accesses.
+        posted_continuation* postedContinuation{};
 
         ~task_state() noexcept
         {
@@ -112,13 +131,24 @@ namespace async::details
 
         [[nodiscard]] constexpr void* done_state() const noexcept { return nullptr; };
 
-        // Set by awaitable_get while it blocks on this state (see task_waiter below). It's an odd address
-        // inside this object, so it differs from the other states (all even or nullptr) and from any coroutine frame.
-        [[nodiscard]] void* waiting_state() const noexcept
+        [[nodiscard]] void* marker(std::size_t offset) const noexcept
         {
-            static_assert(alignof(task_state) % 2 == 0 && alignof(decltype(result)) % 2 == 0);
-            return static_cast<char*>(running_state()) + 1;
+            static_assert(sizeof(stateOrCompletion) > 3);
+            return const_cast<char*>(reinterpret_cast<const char*>(std::addressof(stateOrCompletion))) + offset;
         }
+
+        // The markers below are addresses inside stateOrCompletion itself (running_state is its first byte), so they
+        // differ from each other, from ready_state and done_state, and from any coroutine frame's address, without
+        // assuming anything about how frame addresses are aligned.
+
+        // Set by awaitable_get while it blocks on this state (see task_waiter below).
+        [[nodiscard]] void* waiting_state() const noexcept { return marker(1); }
+
+        // Set by task<T>::resume_on while it writes postedContinuation.
+        [[nodiscard]] void* posting_state() const noexcept { return marker(2); }
+
+        // Set by task<T>::resume_on once postedContinuation is written: whoever completes the task posts it.
+        [[nodiscard]] void* posted_state() const noexcept { return marker(3); }
 
         [[nodiscard]] bool is_running() const noexcept { return stateOrCompletion == running_state(); }
 
@@ -129,7 +159,7 @@ namespace async::details
         [[nodiscard]] bool is_completion(void* value) const noexcept
         {
             return value != running_state() && value != ready_state() && value != done_state() &&
-                   value != waiting_state();
+                   value != waiting_state() && value != posting_state() && value != posted_state();
         }
 
         [[nodiscard]] std::coroutine_handle<> mark_ready() noexcept
@@ -150,6 +180,24 @@ namespace async::details
                 return std::coroutine_handle<>{};
             }
 #endif
+
+            if (previousStateOrCompletion == posting_state())
+            {
+                // resume_on hasn't finished publishing its continuation; it sees ready and posts the coroutine itself.
+                return std::coroutine_handle<>{};
+            }
+
+            if (previousStateOrCompletion == posted_state())
+            {
+                // The awaiter is in the awaiting coroutine's frame, which the scheduler may resume and destroy as soon
+                // as post is called, so copy what's needed first and don't touch the awaiter afterward. Returning an
+                // empty handle keeps the caller from also resuming the coroutine.
+                const posted_continuation& continuation{ *postedContinuation };
+                const std::coroutine_handle<> handle{ continuation.handle };
+                const scheduler_ref scheduler{ continuation.scheduler };
+                scheduler.post_or_terminate(handle);
+                return std::coroutine_handle<>{};
+            }
 
             if (is_completion(previousStateOrCompletion))
             {
@@ -222,8 +270,23 @@ namespace async
             return m_state->result();
         }
 
+        ///
+        /// Returns an awaitable that gives the same result as co_await on this task, but always resumes the awaiting
+        /// coroutine by calling scheduler.post, even if the task has already completed. The awaitable keeps a
+        /// reference to the scheduler, which must outlive the co_await and any post call in progress (the resumed
+        /// coroutine may finish, and destroy the scheduler, before post returns).
+        ///
+        template <typename Scheduler, std::enable_if_t<details::is_scheduler_v<Scheduler>, int> = 0>
+        [[nodiscard]] details::task_resume_on<T> resume_on(Scheduler& scheduler) const noexcept
+        {
+            return details::task_resume_on<T>{ *this, details::scheduler_ref{ scheduler } };
+        }
+
     private:
         friend struct details::task_waiter;
+
+        template <typename>
+        friend struct details::task_resume_on_awaiter;
 
         // Returns false if the task is already ready, and throws if it already has a continuation or is done.
         [[nodiscard]] bool try_set_continuation(void* continuation) const
@@ -261,6 +324,79 @@ namespace async::details
 
     template <typename T>
     inline constexpr bool is_task_v{ is_task<T>::value };
+
+    // The awaitable that task<T>::resume_on returns. Each co_await on it gets its own awaiter, and so its own
+    // posted_continuation: a co_await that throws because the task already has a continuation never touches the one
+    // that another co_await published.
+    template <typename T>
+    struct task_resume_on final
+    {
+        task_resume_on(const ::async::task<T>& task, scheduler_ref scheduler) noexcept :
+            m_task{ task }, m_scheduler{ scheduler }
+        {
+        }
+
+        [[nodiscard]] task_resume_on_awaiter<T> operator co_await() const noexcept
+        {
+            return task_resume_on_awaiter<T>{ m_task, m_scheduler };
+        }
+
+    private:
+        ::async::task<T> m_task;
+        scheduler_ref m_scheduler;
+    };
+
+    // The awaiter for one co_await on a task_resume_on. It refers to the task_resume_on's task, which outlives the
+    // co_await expression.
+    template <typename T>
+    struct task_resume_on_awaiter final
+    {
+        task_resume_on_awaiter(const ::async::task<T>& task, scheduler_ref scheduler) noexcept :
+            m_task{ task }, m_continuation{ std::coroutine_handle<>{}, scheduler }
+        {
+        }
+
+        [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
+
+        void await_suspend(std::coroutine_handle<> handle)
+        {
+            m_continuation.handle = handle;
+            const scheduler_ref scheduler{ m_continuation.scheduler };
+            task_state<T>& state{ *m_task.m_state };
+            void* currentStateOrCompletion{ state.running_state() };
+
+            // First claim the state, so a co_await that loses (and throws) never writes postedContinuation. Then write
+            // it and publish it. Once the publishing exchange succeeds or post is called, another thread may resume
+            // the coroutine and destroy its frame, including this awaiter and its reference to the task's state. So
+            // each of them is the last thing this does: after them, it touches no member, no state and no frame.
+            if (state.stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, state.posting_state()))
+            {
+                state.postedContinuation = &m_continuation;
+                void* postingState{ state.posting_state() };
+
+                if (state.stateOrCompletion.compare_exchange_strong(postingState, state.posted_state()))
+                {
+                    // Whoever completes the task posts the coroutine (see task_state::mark_ready).
+                    return;
+                }
+
+                // The task completed while this was publishing, and mark_ready left posting the coroutine to this.
+            }
+            else if (currentStateOrCompletion != state.ready_state() && currentStateOrCompletion != state.done_state())
+            {
+                throw std::runtime_error{ "task<T> may be co_awaited (or have await_suspend() used) only once." };
+            }
+
+            // The task has already completed (or, if it's done, await_resume throws as it does for co_await).
+            scheduler.post_or_terminate(handle);
+        }
+
+        T await_resume() const { return m_task.await_resume(); }
+
+    private:
+        const ::async::task<T>& m_task;
+        posted_continuation m_continuation;
+    };
 
 #if defined(__cpp_lib_atomic_wait)
     // Used by awaitable_get for a task<T>, with the same results and exceptions as awaiting the task from a coroutine,
