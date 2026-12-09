@@ -1,0 +1,4 @@
+# These test coroutines leak their frames by design: some stay suspended forever (task<T> does not own its coroutine
+# frame), and some let unhandled_exception() exit by throwing, which leaves the frame at its final suspend point.
+leak:never_ready_awaitable
+leak:propagates_unhandled_exception
