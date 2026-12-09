@@ -43,6 +43,7 @@ endif()
 
 add_executable(cpp-async-tests
     awaitable_get_tests.cpp
+    awaitable_result_tests.cpp
     awaitable_then_tests.cpp
     program.cpp
     task_canceled_tests.cpp

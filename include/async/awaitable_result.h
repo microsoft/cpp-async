@@ -5,8 +5,11 @@
 #include <cassert>
 #include <cstring>
 #include <exception>
+#include <memory>
+#include <new>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 namespace async
 {
@@ -94,7 +97,7 @@ namespace async
 
         union result_union
         {
-            constexpr result_union() noexcept { std::ignore = std::memset(this, 0, sizeof(*this)); }
+            constexpr result_union() noexcept : unset{} {}
 
             result_union(const result_union&) = delete;
             result_union(result_union&&) noexcept = delete;
@@ -104,6 +107,10 @@ namespace async
             result_union& operator=(const result_union&) = delete;
             result_union& operator=(result_union&&) noexcept = delete;
 
+            // The active member while m_storageType is unset; lets the constructor stay constexpr.
+            struct empty
+            {
+            } unset;
             possible_reference value;
             std::exception_ptr exception;
         };
