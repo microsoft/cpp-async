@@ -28,7 +28,7 @@ namespace async
             case result_union_type::value:
                 new (std::addressof(m_storage.value)) possible_reference{ std::move(other.m_storage.value) };
                 break;
-            default:
+            case result_union_type::unset:
                 break;
             }
 
@@ -45,6 +45,8 @@ namespace async
                 break;
             case result_union_type::value:
                 m_storage.value.~possible_reference();
+                break;
+            case result_union_type::unset:
                 break;
             }
         }
