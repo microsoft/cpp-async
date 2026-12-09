@@ -5,6 +5,21 @@ related types needed to write an actual coroutine or functions to consume corout
 provides support types and functions to fill that gap, until such capabilities are made available as part of the C++
 Standard Library.
 
+# Status
+
+cpp-async is maintained and available through vcpkg. It is a small, portable library for code that already has its own
+threads, callbacks or event loop: a coroutine `task<T>` type, a .NET-style `task_completion_source<T>` for completing a
+task from non-coroutine code, and helpers to block on, continue from or convert any awaitable. It doesn't provide a
+thread pool, scheduler, timers or `when_all`/`when_any`.
+
+Design choices to know before adopting it:
+* `task<T>` is eager, like .NET's `Task`: calling a coroutine that returns a `task<T>` runs it immediately, up to its
+  first suspension, rather than when the task is first co_awaited.
+* `task<T>` is copyable; copies share one result, which may be co_awaited only once.
+* Cancellation is up to the caller; see Cancellation below for patterns built on std::stop_token.
+
+Roadmap: [#33](https://github.com/microsoft/cpp-async/issues/33).
+
 # awaitable_get()
 
 This function allows blocking the calling thread until an awaitable completes and returns the awaitable's value (or
