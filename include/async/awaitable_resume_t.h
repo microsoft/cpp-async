@@ -13,17 +13,21 @@ namespace async::details
         using type = T;
     };
 
-#if defined(__cpp_concepts) && !defined(_WIN32)
+    // MSVC uses the std::void_t specializations below because the constrained versions failed to compile with MSVC's
+    // C++20 mode (5b85f56); Clang, including clang-cl, needs the constrained versions in C++20 (293cce5).
+#if defined(__cpp_concepts) && (!defined(_MSC_VER) || defined(__clang__))
 
+    // co_await applies operator co_await to the awaitable as an rvalue (callers co_await std::move(awaitable)), so
+    // check the rvalue form, which also accepts &&-qualified member and T&& non-member overloads.
     template <typename T>
-        requires(requires(T t) { t.operator co_await(); })
+        requires(requires { std::declval<T>().operator co_await(); })
     struct co_await_operator_or_self<T> final
     {
         using type = decltype(std::declval<T>().operator co_await());
     };
 
     template <typename T>
-        requires(requires(T t) { operator co_await(t); })
+        requires(requires { operator co_await(std::declval<T>()); })
     struct co_await_operator_or_self<T> final
     {
         using type = decltype(operator co_await(std::declval<T>()));

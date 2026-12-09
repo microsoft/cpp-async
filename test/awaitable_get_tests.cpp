@@ -6,6 +6,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <catch2/catch.hpp>
 #include "async/awaitable_get.h"
 #include "async/atomic_acq_rel.h"
@@ -14,6 +15,7 @@
 #include "awaitable_value_member_operator_co_await.h"
 #include "awaitable_value_non_member_operator_co_await.h"
 #include "awaitable_value_resume_spy.h"
+#include "awaitable_value_rvalue_member_operator_co_await.h"
 #include "awaitable_value_throws.h"
 #include "awaitable_void_resume_spy.h"
 #include "awaitable_void_throws.h"
@@ -163,6 +165,19 @@ TEST_CASE("awaitable_get<T w/non-member operator co_await> returns awaitable val
 
     // Act
     int actual{ async::awaitable_get(awaitable_value_non_member_operator_co_await{ expected }) };
+
+    // Assert
+    REQUIRE(expected == actual);
+}
+
+TEST_CASE("awaitable_get<T w/rvalue-qualified member operator co_await> returns awaitable value")
+{
+    // Arrange
+    constexpr int expected{ 123 };
+    static_assert(std::is_same_v<async::awaitable_resume_t<awaitable_value_rvalue_member_operator_co_await<int>>, int>);
+
+    // Act
+    int actual{ async::awaitable_get(awaitable_value_rvalue_member_operator_co_await{ expected }) };
 
     // Assert
     REQUIRE(expected == actual);

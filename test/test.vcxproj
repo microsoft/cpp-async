@@ -181,6 +181,7 @@
     <ClInclude Include="awaitable_value_member_operator_co_await.h" />
     <ClInclude Include="awaitable_value_non_member_operator_co_await.h" />
     <ClInclude Include="awaitable_value_resume_spy.h" />
+    <ClInclude Include="awaitable_value_rvalue_member_operator_co_await.h" />
     <ClInclude Include="awaitable_value_throws.h" />
     <ClInclude Include="awaitable_void.h" />
     <ClInclude Include="awaitable_void_resume_spy.h" />
