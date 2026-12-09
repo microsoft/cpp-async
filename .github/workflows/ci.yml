@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: GCC 13
+            os: ubuntu-24.04
+            cxx: g++-13
+          - name: GCC 14 ASan+UBSan
+            os: ubuntu-24.04
+            cxx: g++-14
+            sanitizers: address;undefined
+          - name: GCC 14 TSan
+            os: ubuntu-24.04
+            cxx: g++-14
+            sanitizers: thread
+          - name: Clang 18
+            os: ubuntu-24.04
+            cxx: clang++-18
+          - name: Clang 18 ASan+UBSan
+            os: ubuntu-24.04
+            cxx: clang++-18
+            sanitizers: address;undefined
+          - name: Clang 18 TSan
+            os: ubuntu-24.04
+            cxx: clang++-18
+            sanitizers: thread
+          - name: Apple Clang
+            os: macos-latest
+            cxx: clang++
+          - name: Apple Clang ASan+UBSan
+            os: macos-latest
+            cxx: clang++
+            sanitizers: address;undefined
+          - name: MSVC C++20
+            os: windows-latest
+          - name: MSVC C++17 /await:strict
+            os: windows-latest
+            std: 17
+          - name: clang-cl C++20
+            os: windows-latest
+            toolset: ClangCL
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # Ubuntu 24.04 runners use more mmap randomization bits than the sanitizer runtimes support.
+      - name: Reduce mmap randomization for sanitizers
+        if: runner.os == 'Linux' && matrix.sanitizers
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      - name: Configure
+        shell: bash
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          ${{ matrix.cxx && format('-DCMAKE_CXX_COMPILER={0}', matrix.cxx) || '' }}
+          ${{ matrix.std && format('-DCMAKE_CXX_STANDARD={0}', matrix.std) || '' }}
+          ${{ matrix.toolset && format('-T {0}', matrix.toolset) || '' }}
+          "-DCPP_ASYNC_SANITIZERS=${{ matrix.sanitizers }}"
+
+      - name: Compile each header on its own
+        run: cmake --build build --config Debug --target cpp-async-header-check
+
+      - name: Build tests
+        run: cmake --build build --config Debug --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Debug --output-on-failure
+        env:
+          ASAN_OPTIONS: detect_stack_use_after_return=1
+          UBSAN_OPTIONS: print_stacktrace=1
+          TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
