@@ -189,23 +189,49 @@ TEST_CASE("task_completion_source<void>.try_set_value() sets completionException
 
 namespace
 {
-    struct co_await_void_propagates_unhandled_exception_task final
+    // A coroutine type whose unhandled_exception() rethrows, so the exception reaches whatever resumed the coroutine
+    // (here, the task_completion_source setter). The coroutine is then suspended at its final suspend point, so this
+    // object owns the frame and destroys it.
+    struct propagates_unhandled_exception_task final
     {
         struct promise_type final
         {
-            constexpr co_await_void_propagates_unhandled_exception_task get_return_object() const noexcept
+            propagates_unhandled_exception_task get_return_object() noexcept
             {
-                return {};
+                return propagates_unhandled_exception_task{ std::coroutine_handle<promise_type>::from_promise(*this) };
             }
 
             constexpr std::suspend_never initial_suspend() const noexcept { return {}; }
             void unhandled_exception() const { std::rethrow_exception(std::current_exception()); }
             constexpr void return_void() const noexcept {}
-            constexpr std::suspend_never final_suspend() const noexcept { return {}; }
+            constexpr std::suspend_always final_suspend() const noexcept { return {}; }
         };
+
+        propagates_unhandled_exception_task(propagates_unhandled_exception_task&& other) noexcept :
+            m_handle{ std::exchange(other.m_handle, {}) }
+        {
+        }
+
+        propagates_unhandled_exception_task& operator=(propagates_unhandled_exception_task&&) = delete;
+
+        ~propagates_unhandled_exception_task()
+        {
+            if (m_handle)
+            {
+                m_handle.destroy();
+            }
+        }
+
+    private:
+        explicit propagates_unhandled_exception_task(std::coroutine_handle<promise_type> handle) noexcept :
+            m_handle{ handle }
+        {
+        }
+
+        std::coroutine_handle<promise_type> m_handle;
     };
 
-    co_await_void_propagates_unhandled_exception_task co_await_void_propagates_unhandled_exception(
+    propagates_unhandled_exception_task co_await_void_propagates_unhandled_exception(
         async::task<void>&& awaitable, std::exception_ptr exception)
     {
         async::task<void> capturedAwaitable{ std::move(awaitable) };
@@ -227,7 +253,8 @@ TEST_CASE("task_completion_source<void>.try_set_value() returns false when compl
     // Arrange
     async::task_completion_source<void> promise{};
     std::exception_ptr expectedCompletionException{ std::make_exception_ptr(std::runtime_error{ "" }) };
-    co_await_void_propagates_unhandled_exception(promise.task(), expectedCompletionException);
+    propagates_unhandled_exception_task awaiter{ co_await_void_propagates_unhandled_exception(
+        promise.task(), expectedCompletionException) };
     std::exception_ptr ignore{};
 
     // Act
@@ -248,7 +275,8 @@ TEST_CASE("task_completion_source<void>.try_set_value() sets completionException
     // Arrange
     async::task_completion_source<void> promise{};
     std::runtime_error expected{ "expected" };
-    co_await_void_propagates_unhandled_exception(promise.task(), std::make_exception_ptr(expected));
+    propagates_unhandled_exception_task awaiter{ co_await_void_propagates_unhandled_exception(
+        promise.task(), std::make_exception_ptr(expected)) };
     std::exception_ptr actual{};
 
     // Act
@@ -553,7 +581,8 @@ TEST_CASE("task_completion_source<void>.try_set_exception() sets completionExcep
     // Arrange
     async::task_completion_source<void> promise{};
     std::runtime_error expected{ "expected" };
-    co_await_void_propagates_unhandled_exception(promise.task(), std::make_exception_ptr(expected));
+    propagates_unhandled_exception_task awaiter{ co_await_void_propagates_unhandled_exception(
+        promise.task(), std::make_exception_ptr(expected)) };
     std::exception_ptr exception{ std::make_exception_ptr(std::runtime_error{ "bad" }) };
     std::exception_ptr actual{};
 
@@ -569,7 +598,8 @@ TEST_CASE("task_completion_source<void>.try_set_exception() returns false when c
     // Arrange
     async::task_completion_source<void> promise{};
     std::exception_ptr expectedCompletionException{ std::make_exception_ptr(std::runtime_error{ "" }) };
-    co_await_void_propagates_unhandled_exception(promise.task(), expectedCompletionException);
+    propagates_unhandled_exception_task awaiter{ co_await_void_propagates_unhandled_exception(
+        promise.task(), expectedCompletionException) };
     std::exception_ptr exception{ std::make_exception_ptr(std::runtime_error{ "" }) };
     std::exception_ptr ignore{};
 
@@ -895,38 +925,20 @@ TEST_CASE("task_completion_source<T>.try_set_value() sets completionException to
 
 namespace
 {
-    struct co_await_value_propagates_unhandled_exception_task final
-    {
-        struct promise_type final
-        {
-            constexpr co_await_value_propagates_unhandled_exception_task get_return_object() const noexcept
-            {
-                return {};
-            }
-
-            constexpr std::suspend_never initial_suspend() const noexcept { return {}; }
-            void unhandled_exception() const { std::rethrow_exception(std::current_exception()); }
-            constexpr void return_value(int) const noexcept {}
-            constexpr std::suspend_never final_suspend() const noexcept { return {}; }
-        };
-    };
-
-    co_await_value_propagates_unhandled_exception_task co_await_value_propagates_unhandled_exception(
+    propagates_unhandled_exception_task co_await_value_propagates_unhandled_exception(
         async::task<int>&& awaitable, std::exception_ptr exception)
     {
         async::task<int> capturedAwaitable{ std::move(awaitable) };
-        int ignore{};
 
         try
         {
-            ignore = co_await std::move(capturedAwaitable);
+            std::ignore = co_await std::move(capturedAwaitable);
         }
         catch (...)
         {
         }
 
         std::rethrow_exception(exception);
-        co_return ignore; // Will never execute, but the compiler needs this line.
     }
 }
 
@@ -935,7 +947,8 @@ TEST_CASE("task_completion_source<T>.try_set_value() returns false when completi
     // Arrange
     async::task_completion_source<int> promise{};
     std::exception_ptr expectedCompletionException{ std::make_exception_ptr(std::runtime_error{ "" }) };
-    co_await_value_propagates_unhandled_exception(promise.task(), expectedCompletionException);
+    propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+        promise.task(), expectedCompletionException) };
     constexpr int value{ 123 };
     std::exception_ptr ignore{};
 
@@ -952,7 +965,8 @@ TEST_CASE("task_completion_source<T>.try_set_value() sets completionException wh
     // Arrange
     async::task_completion_source<int> promise{};
     std::runtime_error expected{ "expected" };
-    co_await_value_propagates_unhandled_exception(promise.task(), std::make_exception_ptr(expected));
+    propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+        promise.task(), std::make_exception_ptr(expected)) };
     constexpr int value{ 123 };
     std::exception_ptr actual{};
 
@@ -1263,7 +1277,8 @@ TEST_CASE("task_completion_source<T>.try_set_exception() sets completionExceptio
     // Arrange
     async::task_completion_source<int> promise{};
     std::runtime_error expected{ "expected" };
-    co_await_value_propagates_unhandled_exception(promise.task(), std::make_exception_ptr(expected));
+    propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+        promise.task(), std::make_exception_ptr(expected)) };
     std::exception_ptr exception{ std::make_exception_ptr(std::runtime_error{ "bad" }) };
     std::exception_ptr actual{};
 
@@ -1279,7 +1294,8 @@ TEST_CASE("task_completion_source<T>.try_set_exception() returns false when comp
     // Arrange
     async::task_completion_source<int> promise{};
     std::exception_ptr expectedCompletionException{ std::make_exception_ptr(std::runtime_error{ "" }) };
-    co_await_value_propagates_unhandled_exception(promise.task(), expectedCompletionException);
+    propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+        promise.task(), expectedCompletionException) };
     std::exception_ptr exception{ std::make_exception_ptr(std::runtime_error{ "" }) };
     std::exception_ptr ignore{};
 
