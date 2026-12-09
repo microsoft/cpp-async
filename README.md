@@ -52,11 +52,13 @@ int main()
 # awaitable_then()
 
 This function allows scheduling a single continuation to run when an awaitable completes. It provides a single argument
-to the continuation, which, when invoked, returns the awaitable's (or void, as appropriate) if the awaitable succeeded
-or throws if the awaitable failed. It works with any awaitable type.
+to the continuation, which, when invoked, returns the awaitable's value (or void, as appropriate) if the awaitable
+succeeded or throws if the awaitable failed. It works with any awaitable type.
 
-If the provided continuation throws, await_then terminates the process. (A caller can avoid this behavior by surrounding
-the continuation in a try/catch block.)
+If the provided continuation throws, awaitable_then terminates the process, whether the awaitable completed before
+awaitable_then returned or later. (To avoid this behavior, catch exceptions inside the continuation, as the second
+example below does.) Before version 1.3.0, the exception instead propagated to whatever code completed the awaitable:
+the caller of awaitable_then, or the code that resumed the awaitable, such as task_completion_source<T>::set_value.
 
 Example usage:
 ```c++
