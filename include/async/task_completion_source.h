@@ -2,7 +2,12 @@
 
 #pragma once
 
+#include <cassert>
+#include <coroutine>
+#include <exception>
 #include <memory>
+#include <stdexcept>
+#include <utility>
 #include "atomic_acq_rel.h"
 #include "task.h"
 
