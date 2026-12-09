@@ -168,6 +168,7 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="awaitable_get_tests.cpp" />
+    <ClCompile Include="awaitable_result_tests.cpp" />
     <ClCompile Include="awaitable_then_tests.cpp" />
     <ClCompile Include="program.cpp" />
     <ClCompile Include="task_canceled_tests.cpp" />
