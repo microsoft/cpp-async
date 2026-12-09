@@ -54,6 +54,15 @@ add_executable(cpp-async-tests
 target_link_libraries(cpp-async-tests PRIVATE cpp-async-test-options Catch2::Catch2)
 add_test(NAME cpp-async-tests COMMAND cpp-async-tests)
 
+add_executable(cpp-async-terminate-tests terminate_tests.cpp)
+target_link_libraries(cpp-async-terminate-tests PRIVATE cpp-async-test-options)
+
+foreach(scenario IN ITEMS
+        awaitable_then_continuation_throws_after_synchronous_completion
+        awaitable_then_continuation_throws_after_asynchronous_completion)
+    add_test(NAME terminate.${scenario} COMMAND cpp-async-terminate-tests ${scenario})
+endforeach()
+
 # Compile each public header on its own (twice, to check its include guard) so a missing #include fails the build.
 file(GLOB public_headers CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/include/async/*.h)
 set(header_check_sources)

@@ -10,6 +10,15 @@
 
 namespace async::details
 {
+    // A continuation that throws terminates the process, as documented for awaitable_then; exiting a noexcept function
+    // via an exception calls std::terminate. Exceptions from the coroutine before it first suspends (such as from the
+    // awaitable's move constructor) still propagate to awaitable_then's caller.
+    template <typename Continuation, typename Result>
+    void invoke_continuation(Continuation& continuation, Result&& result) noexcept
+    {
+        continuation(std::forward<Result>(result));
+    }
+
     struct then_task final
     {
         struct promise_type final
@@ -39,7 +48,7 @@ namespace async::details
                 result.set_exception(std::current_exception());
             }
 
-            continuation(std::move(result));
+            invoke_continuation(continuation, std::move(result));
             co_return;
         }
     };
@@ -61,7 +70,7 @@ namespace async::details
                 exception = std::current_exception();
             }
 
-            continuation(awaitable_result<void>{ exception });
+            invoke_continuation(continuation, awaitable_result<void>{ exception });
             co_return;
         }
     };
