@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.25)
 
-project(cpp-async VERSION 1.2.1 LANGUAGES CXX)
+project(cpp-async VERSION 1.3.0 LANGUAGES CXX)
 
 add_library(cpp-async INTERFACE)
 add_library(cpp-async::cpp-async ALIAS cpp-async)
