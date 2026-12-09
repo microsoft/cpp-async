@@ -181,7 +181,7 @@ TEST_CASE("awaitable_then<T> awaitable result returns value")
     auto awaitable = awaitable_value(std::move(verifyMoveOnlyTypeWorksAtCompileTime));
     auto continuation = [&actual, &done](async::awaitable_result<std::unique_ptr<std::string_view>> result)
     {
-        actual = std::move(result());
+        actual = result();
         done.set();
     };
 

@@ -12,7 +12,7 @@ struct awaitable_void_throws final
 
     [[nodiscard]] constexpr bool await_ready() const noexcept { return true; }
 
-    [[nodiscard]] constexpr bool await_suspend(std::coroutine_handle<>) const noexcept
+    [[nodiscard]] bool await_suspend(std::coroutine_handle<>) const noexcept
     {
         assert(false);
         return false;
