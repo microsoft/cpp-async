@@ -18,6 +18,9 @@
     <ClCompile Include="program.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="atomic_acq_rel_tests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="awaitable_get_tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
