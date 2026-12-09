@@ -189,6 +189,7 @@
     <ClInclude Include="awaitable_void_resume_spy.h" />
     <ClInclude Include="awaitable_void_throws.h" />
     <ClInclude Include="callback_thread.h" />
+    <ClInclude Include="manual_scheduler.h" />
     <ClInclude Include="no_default_constructor_move_only.h" />
     <ClInclude Include="simplejthread.h" />
     <ClInclude Include="unobserved_exception_handler_spy.h" />

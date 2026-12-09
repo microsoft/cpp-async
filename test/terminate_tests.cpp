@@ -3,12 +3,14 @@
 // Tests that must observe std::terminate. Each scenario runs in its own process (see CMakeLists.txt); the terminate
 // handler exits successfully, so returning from main or letting an exception escape means the scenario failed.
 
+#include <coroutine>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <stdexcept>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include "async/awaitable_then.h"
 #include "async/task_completion_source.h"
 #include "awaitable_void.h"
@@ -36,6 +38,29 @@ namespace
         std::exception_ptr completionException{};
         std::ignore = source.try_set_value(completionException);
     }
+
+    struct throwing_scheduler final
+    {
+        void post(std::coroutine_handle<>) { throw std::runtime_error{ "post" }; }
+    };
+
+    async::task<void> co_await_void(async::task<void> awaitable) { co_await std::move(awaitable); }
+
+    void task_completion_source_constructor_scheduler_post_throws()
+    {
+        throwing_scheduler scheduler{};
+        async::task_completion_source<void> source{ scheduler };
+        co_await_void(source.task());
+        std::exception_ptr completionException{};
+        std::ignore = source.try_set_value(completionException);
+    }
+
+    void task_completion_source_task_on_moved_from_source()
+    {
+        async::task_completion_source<void> source{};
+        async::task_completion_source<void> moved{ std::move(source) };
+        std::ignore = source.task();
+    }
 }
 
 int main(int argc, char* argv[])
@@ -58,6 +83,14 @@ int main(int argc, char* argv[])
         else if (scenario == "awaitable_then_continuation_throws_after_asynchronous_completion")
         {
             awaitable_then_continuation_throws_after_asynchronous_completion();
+        }
+        else if (scenario == "task_completion_source_constructor_scheduler_post_throws")
+        {
+            task_completion_source_constructor_scheduler_post_throws();
+        }
+        else if (scenario == "task_completion_source_task_on_moved_from_source")
+        {
+            task_completion_source_task_on_moved_from_source();
         }
         else
         {

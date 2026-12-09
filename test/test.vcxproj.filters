@@ -71,6 +71,9 @@
     <ClInclude Include="awaitable_void_throws.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="manual_scheduler.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="no_default_constructor_move_only.h">
       <Filter>Header Files</Filter>
     </ClInclude>

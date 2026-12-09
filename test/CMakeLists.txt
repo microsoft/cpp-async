@@ -64,7 +64,9 @@ target_link_libraries(cpp-async-terminate-tests PRIVATE cpp-async-test-options)
 
 foreach(scenario IN ITEMS
         awaitable_then_continuation_throws_after_synchronous_completion
-        awaitable_then_continuation_throws_after_asynchronous_completion)
+        awaitable_then_continuation_throws_after_asynchronous_completion
+        task_completion_source_constructor_scheduler_post_throws
+        task_completion_source_task_on_moved_from_source)
     add_test(NAME terminate.${scenario} COMMAND cpp-async-terminate-tests ${scenario})
 endforeach()
 

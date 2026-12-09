@@ -16,6 +16,61 @@
 
 namespace async::details
 {
+    // A scheduler is any type with s.post(std::coroutine_handle<>), which arranges for the handle to be resumed later
+    // (for example, on a particular thread or event loop).
+    template <typename T, typename = void>
+    struct is_scheduler : std::false_type
+    {
+    };
+
+    template <typename T>
+    struct is_scheduler<T, std::void_t<decltype(std::declval<T&>().post(std::declval<std::coroutine_handle<>>()))>>
+        : std::true_type
+    {
+    };
+
+    template <typename T>
+    inline constexpr bool is_scheduler_v{ is_scheduler<std::remove_reference_t<T>>::value };
+
+    // A type-erased reference to a scheduler, so posting a coroutine doesn't allocate.
+    struct scheduler_ref final
+    {
+        constexpr scheduler_ref() noexcept = default;
+
+        template <typename Scheduler, std::enable_if_t<is_scheduler_v<Scheduler>, int> = 0>
+        explicit scheduler_ref(Scheduler& scheduler) noexcept :
+            m_scheduler{ const_cast<void*>(static_cast<const volatile void*>(std::addressof(scheduler))) },
+            m_post{ &scheduler_ref::post_to<Scheduler> }
+        {
+        }
+
+        [[nodiscard]] explicit operator bool() const noexcept { return m_post != nullptr; }
+
+        void post_or_terminate(std::coroutine_handle<> handle) const noexcept
+        {
+            try
+            {
+                m_post(m_scheduler, handle);
+            }
+            catch (...)
+            {
+                // Whether or not the scheduler kept the handle, nothing else knows to resume the awaiter, and resuming
+                // it here could race with the scheduler, so there's no safe way to continue.
+                std::terminate();
+            }
+        }
+
+    private:
+        template <typename Scheduler>
+        static void post_to(void* scheduler, std::coroutine_handle<> handle)
+        {
+            static_cast<Scheduler*>(scheduler)->post(handle);
+        }
+
+        void* m_scheduler{};
+        void (*m_post)(void*, std::coroutine_handle<>){};
+    };
+
     template <typename T>
     struct task_promise_type;
 

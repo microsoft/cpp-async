@@ -256,10 +256,29 @@ awaitable type from a function that is not itself a coroutine.
 
 The design of this type is intentionally similar to TaskCompletionSource<TResult> in .NET.
 
-Completing the task (set_value, set_exception, try_set_value or try_set_exception) resumes a coroutine awaiting it
-inline, on the completing thread, before the call returns. Resuming that coroutine throws only if its promise type
-rethrows from unhandled_exception (the coroutine types in this library never do). If resuming the awaiting coroutine
-throws:
+A task_completion_source is copyable: copies share one completion (the same task, completed at most once, by whichever
+copy completes it first), so a callback can capture it by value. Like shared_ptr, different copies may be used on
+different threads at once. A moved-from source is empty: its set_* overloads throw std::runtime_error, its try_set_*
+overloads return false, and task() calls std::terminate.
+
+By design, completing the task (set_value, set_exception, try_set_value or try_set_exception) resumes a coroutine
+awaiting it inline, on the completing thread, before the call returns; the coroutine runs until it next suspends. That
+includes running under any lock the completing code holds. To resume the coroutine elsewhere, either copy the source
+out while holding the lock, unlock, and then complete the copy; or construct the source with a scheduler
+(task_completion_source<int> promise{ scheduler };), where a scheduler is any type with a post(std::coroutine_handle<>)
+member function that arranges for the handle to be resumed later. Then set_value, set_exception, try_set_value and
+try_set_exception on it and all its copies complete the task as usual, but if a coroutine is awaiting it, they call
+scheduler.post with it instead of resuming it. If no coroutine is awaiting yet, they post nothing, and a later co_await
+doesn't suspend. The source keeps a reference to the scheduler, which must outlive the completion and any post call in
+progress. (The coroutine may run, finish, and destroy the scheduler before post returns.) If post throws, they call
+std::terminate.
+
+When the awaiting coroutine is posted, set_value and set_exception never rethrow an exception from it, and the
+completionException parameter of the try_set_* overloads is left empty. A source constructed with a scheduler (and each
+of its copies) always leaves completionException empty, even when try_set_value or try_set_exception returns false
+because the task was already completed or the exception_ptr was empty. Otherwise, resuming the awaiting coroutine
+inline throws only if its promise type rethrows from unhandled_exception (the coroutine types in this library never
+do). If resuming the awaiting coroutine throws:
 - set_value and set_exception rethrow the exception.
 - The try_set_value and try_set_exception overloads that take a completionException parameter return false and set
   completionException to the exception. The task has still been completed, so false with a non-empty
@@ -278,16 +297,15 @@ Example usage:
 ```c++
 async::task<int> compute_async(std::thread& callbackThread)
 {
-    std::shared_ptr<async::task_completion_source<int>> promise{
-        std::make_shared<async::task_completion_source<int>>() };
-    // Capture the task_completion_source shared_ptr by value, or it will get destructed before the callbackThread runs.
-    callbackThread = std::thread{ [promise]()
+    async::task_completion_source<int> promise{};
+    // Capture a copy of the task_completion_source; copies share the same completion.
+    callbackThread = std::thread{ [promise]() mutable
         {
-            promise->set_value(123);
+            promise.set_value(123);
         }
     };
     printf("Returning the task now; will complete it later... ");
-    return promise->task();
+    return promise.task();
 }
 
 int main()
@@ -335,7 +353,7 @@ of std::set_terminate; it returns the previous handler, and get_unobserved_excep
 The default handler is nullptr, which keeps the default behavior.
 
 The handler is called with the exception:
-* when the last reference to a task's result (the last copy of the task, and its task_completion_source if any) is
+* when the last reference to a task's result (the last copy of the task, and of its task_completion_source if any) is
   destroyed while the result holds an exception that was never retrieved (by co_await, await_resume, awaitable_get,
   awaitable_then or to_future); or
 * when a task's coroutine throws after every copy of its task has been destroyed.
