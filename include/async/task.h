@@ -56,7 +56,8 @@ namespace async::details
 
             if (is_completion(previousStateOrCompletion))
             {
-                return std::coroutine_handle<task_promise_type<T>>::from_address(previousStateOrCompletion);
+                // The completion is the awaiting coroutine, whose promise type is unknown here.
+                return std::coroutine_handle<>::from_address(previousStateOrCompletion);
             }
             else
             {
