@@ -43,7 +43,7 @@ namespace async::details
 
         void store(T desired) noexcept { m_value.store(std::forward<T>(desired), std::memory_order_release); }
 
-        void store(T desired) volatile noexcept { m_value.store(std::forward<T>(desired, std::memory_order_release)); }
+        void store(T desired) volatile noexcept { m_value.store(std::forward<T>(desired), std::memory_order_release); }
 
         T load() const noexcept { return std::forward<T>(m_value.load(std::memory_order_acquire)); }
 

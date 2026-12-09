@@ -42,6 +42,7 @@ else()
 endif()
 
 add_executable(cpp-async-tests
+    atomic_acq_rel_tests.cpp
     awaitable_get_tests.cpp
     awaitable_result_tests.cpp
     awaitable_then_tests.cpp
