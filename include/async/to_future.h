@@ -3,7 +3,9 @@
 #pragma once
 
 #include <coroutine>
+#include <exception>
 #include <future>
+#include <utility>
 #include "awaitable_resume_t.h"
 
 namespace async::details
