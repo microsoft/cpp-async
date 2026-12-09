@@ -255,6 +255,20 @@ awaitable type from a function that is not itself a coroutine.
 
 The design of this type is intentionally similar to TaskCompletionSource<TResult> in .NET.
 
+Completing the task (set_value, set_exception, try_set_value or try_set_exception) resumes a coroutine awaiting it
+inline, on the completing thread, before the call returns. Resuming that coroutine throws only if its promise type
+rethrows from unhandled_exception (the coroutine types in this library never do). If resuming the awaiting coroutine
+throws:
+- set_value and set_exception rethrow the exception.
+- The try_set_value and try_set_exception overloads that take a completionException parameter return false and set
+  completionException to the exception. The task has still been completed, so false with a non-empty
+  completionException doesn't mean the task was already completed.
+- The other try_set_value and try_set_exception overloads, which are deprecated, call std::terminate.
+
+A coroutine whose unhandled_exception exits by throwing stays suspended at its final suspend point. Its frame is freed
+only if something holding its coroutine handle destroys the frame, so a coroutine type that rethrows should own its
+frame (for example, destroy the frame in the destructor of the object the coroutine returns).
+
 Example usage:
 ```c++
 async::task<int> compute_async(std::thread& callbackThread)
