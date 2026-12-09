@@ -7,7 +7,9 @@
 #include <exception>
 #include <memory>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
+#include <version>
 #include "atomic_acq_rel.h"
 #include "awaitable_result.h"
 
@@ -15,6 +17,8 @@ namespace async::details
 {
     template <typename T>
     struct task_promise_type;
+
+    struct task_waiter;
 
     template <typename T>
     struct task_state final
@@ -38,6 +42,14 @@ namespace async::details
 
         [[nodiscard]] constexpr void* done_state() const noexcept { return nullptr; };
 
+        // Set by awaitable_get while it blocks on this state (see task_waiter below). It's an odd address
+        // inside this object, so it differs from the other states (all even or nullptr) and from any coroutine frame.
+        [[nodiscard]] void* waiting_state() const noexcept
+        {
+            static_assert(alignof(task_state) % 2 == 0 && alignof(decltype(result)) % 2 == 0);
+            return static_cast<char*>(running_state()) + 1;
+        }
+
         [[nodiscard]] bool is_running() const noexcept { return stateOrCompletion == running_state(); }
 
         [[nodiscard]] bool is_ready() const noexcept { return stateOrCompletion == ready_state(); }
@@ -46,7 +58,8 @@ namespace async::details
 
         [[nodiscard]] bool is_completion(void* value) const noexcept
         {
-            return value != running_state() && value != ready_state() && value != done_state();
+            return value != running_state() && value != ready_state() && value != done_state() &&
+                   value != waiting_state();
         }
 
         [[nodiscard]] std::coroutine_handle<> mark_ready() noexcept
@@ -55,6 +68,18 @@ namespace async::details
             assert(!is_done());
 
             void* previousStateOrCompletion{ stateOrCompletion.exchange(ready_state()) };
+
+#if defined(__cpp_lib_atomic_wait)
+            if (previousStateOrCompletion == waiting_state())
+            {
+                // This touches the state after the exchange, when the waiter may already have returned and released
+                // its references. So every caller of mark_ready must hold its own strong reference to this state for
+                // the whole call: get_completion locks the promise's weak_ptr, and task_completion_source copies its
+                // shared_ptr.
+                stateOrCompletion.notify_all();
+                return std::coroutine_handle<>{};
+            }
+#endif
 
             if (is_completion(previousStateOrCompletion))
             {
@@ -103,19 +128,7 @@ namespace async
                 return false;
             }
 
-            void* currentStateOrCompletion{ m_state->running_state() };
-
-            if (!m_state->stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, handleAddress))
-            {
-                if (currentStateOrCompletion != m_state->ready_state())
-                {
-                    throw std::runtime_error{ "task<T> may be co_awaited (or have await_suspend() used) only once." };
-                }
-
-                return false;
-            }
-
-            return true;
+            return try_set_continuation(handleAddress);
         }
 
         [[nodiscard]] T await_resume() const
@@ -140,8 +153,67 @@ namespace async
         }
 
     private:
+        friend struct details::task_waiter;
+
+        // Returns false if the task is already ready, and throws if it already has a continuation or is done.
+        [[nodiscard]] bool try_set_continuation(void* continuation) const
+        {
+            void* currentStateOrCompletion{ m_state->running_state() };
+
+            if (!m_state->stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, continuation))
+            {
+                if (currentStateOrCompletion != m_state->ready_state())
+                {
+                    throw std::runtime_error{ "task<T> may be co_awaited (or have await_suspend() used) only once." };
+                }
+
+                return false;
+            }
+
+            return true;
+        }
+
         std::shared_ptr<details::task_state<T>> m_state;
     };
+}
+
+namespace async::details
+{
+    template <typename T>
+    struct is_task : std::false_type
+    {
+    };
+
+    template <typename T>
+    struct is_task<::async::task<T>> : std::true_type
+    {
+    };
+
+    template <typename T>
+    inline constexpr bool is_task_v{ is_task<T>::value };
+
+#if defined(__cpp_lib_atomic_wait)
+    // Used by awaitable_get for a task<T>, with the same results and exceptions as awaiting the task from a coroutine,
+    // but it blocks on the task's state word instead, so it doesn't allocate.
+    struct task_waiter final
+    {
+        template <typename T>
+        static T get(const ::async::task<T>& awaitable)
+        {
+            if (!awaitable.await_ready())
+            {
+                const task_state<T>& state{ *awaitable.m_state };
+
+                if (awaitable.try_set_continuation(state.waiting_state()))
+                {
+                    state.stateOrCompletion.wait(state.waiting_state());
+                }
+            }
+
+            return awaitable.await_resume();
+        }
+    };
+#endif
 }
 
 namespace async::details

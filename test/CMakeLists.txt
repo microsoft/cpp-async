@@ -52,6 +52,11 @@ add_executable(cpp-async-tests
     task_tests.cpp
     to_future_tests.cpp)
 target_link_libraries(cpp-async-tests PRIVATE cpp-async-test-options Catch2::Catch2)
+
+# The allocation-counting tests replace the global operator new and delete, which the sanitizer runtimes also replace.
+if(NOT CPP_ASYNC_SANITIZERS)
+    target_compile_definitions(cpp-async-tests PRIVATE CPP_ASYNC_TEST_COUNT_ALLOCATIONS)
+endif()
 add_test(NAME cpp-async-tests COMMAND cpp-async-tests)
 
 add_executable(cpp-async-terminate-tests terminate_tests.cpp)

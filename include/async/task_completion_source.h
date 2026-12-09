@@ -143,7 +143,9 @@ namespace async::details
             assert(m_completionState.load() == task_completion_state::set);
             exception = {};
 
-            const std::coroutine_handle<> possibleCompletion{ m_taskState->mark_ready() };
+            // Once the task is ready, its awaiter may destroy this source, so hold a reference for mark_ready.
+            const std::shared_ptr<task_state<T>> taskState{ m_taskState };
+            const std::coroutine_handle<> possibleCompletion{ taskState->mark_ready() };
 
             if (possibleCompletion)
             {

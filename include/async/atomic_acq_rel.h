@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <utility>
+#include <version>
 
 namespace async::details
 {
@@ -83,6 +84,12 @@ namespace async::details
             return m_value.compare_exchange_strong(
                 std::forward<T&>(expected), std::forward<T>(desired), std::memory_order_acq_rel);
         }
+
+#if defined(__cpp_lib_atomic_wait)
+        void wait(T old) const noexcept { m_value.wait(std::forward<T>(old), std::memory_order_acquire); }
+
+        void notify_all() noexcept { m_value.notify_all(); }
+#endif
 
     private:
         std::atomic<T> m_value;

@@ -4,10 +4,13 @@
 
 #include <coroutine>
 #include <exception>
+#include <type_traits>
 #include <utility>
+#include <version>
 #include "awaitable_result.h"
 #include "awaitable_resume_t.h"
 #include "event_signal.h"
+#include "task.h"
 
 namespace async::details
 {
@@ -123,15 +126,24 @@ namespace async
     {
         using T = awaitable_resume_t<Awaitable>;
 
-        struct factory final
+#if defined(__cpp_lib_atomic_wait)
+        if constexpr (details::is_task_v<std::remove_cv_t<std::remove_reference_t<Awaitable>>>)
         {
-            static details::get_task<T> create(Awaitable awaitable)
+            return details::task_waiter::get(awaitable);
+        }
+        else
+#endif
+        {
+            struct factory final
             {
-                Awaitable capturedAwaitable{ std::move(awaitable) };
-                co_return co_await std::move(capturedAwaitable);
-            }
-        };
+                static details::get_task<T> create(Awaitable awaitable)
+                {
+                    Awaitable capturedAwaitable{ std::move(awaitable) };
+                    co_return co_await std::move(capturedAwaitable);
+                }
+            };
 
-        return factory::create(std::move(awaitable)).get();
+            return factory::create(std::move(awaitable)).get();
+        }
     }
 }
