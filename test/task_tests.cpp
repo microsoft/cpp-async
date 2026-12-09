@@ -4,6 +4,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <catch2/catch.hpp>
 #include "async/task.h"
 #include "async/event_signal.h"
@@ -145,6 +146,53 @@ TEST_CASE("task<void>.await_suspend() runs continuation when task completes")
 
     // Assert
     REQUIRE(done.wait_for(std::chrono::seconds{ 1 }));
+}
+
+namespace
+{
+    struct capture_handle_awaitable_void final
+    {
+        constexpr explicit capture_handle_awaitable_void(std::coroutine_handle<>& handle) noexcept : m_handle{ handle }
+        {
+        }
+
+        [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
+
+        void await_suspend(std::coroutine_handle<> handle) const noexcept { m_handle = handle; }
+
+        constexpr void await_resume() const noexcept {}
+
+    private:
+        std::coroutine_handle<>& m_handle;
+    };
+
+    async::task<void> task_void_co_await_capture_handle(std::coroutine_handle<>& handle)
+    {
+        co_await capture_handle_awaitable_void{ handle };
+    }
+
+    async::task<void> task_void_co_await_suspending_task_twice(std::coroutine_handle<>& handle, bool& done)
+    {
+        co_await task_void_co_await_capture_handle(handle);
+        co_await task_void_co_await_capture_handle(handle);
+        done = true;
+    }
+}
+
+TEST_CASE("task<void> co_await of a suspended task resumes awaiting coroutine when task completes")
+{
+    // Arrange
+    std::coroutine_handle<> suspended{};
+    bool done{ false };
+    async::task<void> task{ task_void_co_await_suspending_task_twice(suspended, done) };
+
+    // Act
+    std::exchange(suspended, {}).resume();
+    std::exchange(suspended, {}).resume();
+
+    // Assert
+    REQUIRE(done);
+    REQUIRE(task.await_ready());
 }
 
 namespace
