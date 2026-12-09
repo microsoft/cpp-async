@@ -73,6 +73,6 @@ namespace async
     {
         using T = awaitable_resume_t<Awaitable>;
 
-        details::then_task_factory<T, Awaitable, Continuation>::create(std::move(awaitable), continuation);
+        details::then_task_factory<T, Awaitable, Continuation>::create(std::move(awaitable), std::move(continuation));
     }
 }
