@@ -114,6 +114,27 @@ TEST_CASE("awaitable_then<void> awaitable result does not throw if awaitable doe
     REQUIRE_NOTHROW(rethrow_if_non_null(actual));
 }
 
+TEST_CASE("awaitable_then<void> accepts a move-only continuation")
+{
+    // Arrange
+    constexpr int expected{ 123 };
+    std::unique_ptr<int> captured{ std::make_unique<int>(expected) };
+    int actual{};
+    async::event_signal done{};
+    auto continuation = [captured = std::move(captured), &actual, &done](async::awaitable_result<void>)
+    {
+        actual = *captured;
+        done.set();
+    };
+
+    // Act
+    async::awaitable_then(awaitable_void{}, std::move(continuation));
+    done.wait_for_or_throw(std::chrono::seconds{ 1 });
+
+    // Assert
+    REQUIRE(expected == actual);
+}
+
 TEST_CASE("awaitable_then<T> waits until resume from suspension to run completion")
 {
     // Arrange
