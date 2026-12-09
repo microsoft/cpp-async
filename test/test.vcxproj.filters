@@ -47,6 +47,9 @@
     <ClInclude Include="awaitable_value_resume_spy.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="awaitable_value_rvalue_member_operator_co_await.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="callback_thread.h">
       <Filter>Header Files</Filter>
     </ClInclude>
