@@ -54,11 +54,6 @@ add_executable(cpp-async-tests
 target_link_libraries(cpp-async-tests PRIVATE cpp-async-test-options Catch2::Catch2)
 add_test(NAME cpp-async-tests COMMAND cpp-async-tests)
 
-if("address" IN_LIST CPP_ASYNC_SANITIZERS)
-    set_tests_properties(cpp-async-tests PROPERTIES
-        ENVIRONMENT "LSAN_OPTIONS=suppressions=${CMAKE_CURRENT_SOURCE_DIR}/lsan.supp:print_suppressions=0")
-endif()
-
 # Compile each public header on its own (twice, to check its include guard) so a missing #include fails the build.
 file(GLOB public_headers CONFIGURE_DEPENDS ${PROJECT_SOURCE_DIR}/include/async/*.h)
 set(header_check_sources)

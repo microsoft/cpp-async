@@ -1,3 +1,0 @@
-# These test coroutines stay suspended forever and leak their frames by design (task<T> does not own its coroutine
-# frame).
-leak:never_ready_awaitable
