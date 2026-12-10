@@ -135,6 +135,9 @@ destructed (which would only be after executing any code that will run next). Bo
 alternative would avoid the need for an internal heap allocation when creating the task at the expense of keeping
 (potentially large) coroutine frame memory in use longer.
 
+A task's result is destroyed when the last copy of the task is destroyed, or, if that happens while the task's coroutine
+is still finishing (after co_return, while it destroys its locals), when the coroutine completes.
+
 By default, a coroutine awaiting a task<T> resumes inline, on whichever thread completes the task. To choose where it
 resumes instead, co_await task.resume_on(scheduler), where a scheduler is any type with a post(std::coroutine_handle<>)
 member function that arranges for the handle to be resumed later. It gives the same result, and throws the same
@@ -373,7 +376,7 @@ The default handler is nullptr, which keeps the default behavior.
 The handler is called with the exception:
 * when the last reference to a task's result (the last copy of the task, and of its task_completion_source if any) is
   destroyed while the result holds an exception that was never retrieved (by co_await, await_resume, awaitable_get,
-  awaitable_then or to_future); or
+  awaitable_then or to_future), or, if the task's coroutine is still finishing then, when the coroutine completes; or
 * when a task's coroutine throws after every copy of its task has been destroyed.
 
 It runs on whichever thread drops the last reference or runs the coroutine, and is called at most once per exception.

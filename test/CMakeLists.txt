@@ -47,9 +47,11 @@ add_executable(cpp-async-tests
     awaitable_get_tests.cpp
     awaitable_result_tests.cpp
     awaitable_then_tests.cpp
+    incomplete_result_task.cpp
     program.cpp
     task_canceled_tests.cpp
     task_completion_source_tests.cpp
+    task_state_tests.cpp
     task_tests.cpp
     to_future_tests.cpp)
 target_link_libraries(cpp-async-tests PRIVATE cpp-async-test-options Catch2::Catch2)

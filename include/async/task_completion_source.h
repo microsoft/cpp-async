@@ -5,7 +5,7 @@
 #include <cassert>
 #include <coroutine>
 #include <exception>
-#include <memory>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -21,33 +21,68 @@ namespace async::details
         set
     };
 
-    // The state shared by a task_completion_source and its copies. Its tasks point at the taskState member (sharing
-    // ownership of this whole object), so coroutine-created tasks don't pay for the members only a source needs.
+    // A task_completion_source's state: the task's state and the claim, in one allocation. Only the setter that moves
+    // the claim from unset to setting may publish the result. Coroutine-created tasks use a plain task_state, so they
+    // don't pay for the claim.
     template <typename T>
-    struct completion_source_state final
+    struct task_completion_source_state final : task_state<T>
     {
-        explicit completion_source_state(scheduler_ref completionScheduler) noexcept : scheduler{ completionScheduler }
+        task_completion_source_state() noexcept : task_state<T>{ 1, &destroy_state<task_completion_source_state> } {}
+
+        static task_completion_source_state* create()
         {
-            taskState.stateOrCompletion = taskState.running_state();
+            return ::new (allocate_state<task_completion_source_state>()) task_completion_source_state{};
         }
 
-        task_state<T> taskState;
-
-        // The claim: only the setter that moves this from unset to setting may publish the result.
-        atomic_acq_rel<task_completion_state> completionState{ task_completion_state::unset };
-
-        // The scheduler from the constructor option, if any; never changes.
-        const scheduler_ref scheduler;
+        atomic_acq_rel<task_completion_state> claim{ task_completion_state::unset };
     };
 
+    // A task_completion_source and its copies share one task_completion_source_state. Each copy also holds the
+    // constructor's scheduler, if any, which never changes, so coroutine-created tasks don't pay for it.
     template <typename T>
     struct task_completion_source_core final
     {
         task_completion_source_core() : task_completion_source_core{ scheduler_ref{} } {}
 
         explicit task_completion_source_core(scheduler_ref scheduler) :
-            m_state{ std::make_shared<completion_source_state<T>>(scheduler) }
+            m_state{ task_completion_source_state<T>::create() }, m_scheduler{ scheduler }
         {
+        }
+
+        task_completion_source_core(const task_completion_source_core& other) noexcept :
+            m_state{ other.m_state }, m_scheduler{ other.m_scheduler }
+        {
+            if (m_state)
+            {
+                m_state->add_strong();
+            }
+        }
+
+        task_completion_source_core(task_completion_source_core&& other) noexcept :
+            m_state{ std::exchange(other.m_state, nullptr) }, m_scheduler{ other.m_scheduler }
+        {
+        }
+
+        ~task_completion_source_core() noexcept
+        {
+            if (m_state)
+            {
+                m_state->release_strong();
+            }
+        }
+
+        task_completion_source_core& operator=(const task_completion_source_core& other) noexcept
+        {
+            task_completion_source_core copy{ other };
+            swap(copy);
+            return *this;
+        }
+
+        task_completion_source_core& operator=(task_completion_source_core&& other) noexcept
+        {
+            task_completion_source_core moved{ std::move(other) };
+            swap(moved);
+            return *this;
         }
 
         ::async::task<T> task() const noexcept
@@ -57,7 +92,8 @@ namespace async::details
                 std::terminate();
             }
 
-            return ::async::task<T>{ std::shared_ptr<task_state<T>>{ m_state, std::addressof(m_state->taskState) } };
+            m_state->add_strong();
+            return ::async::task<T>{ m_state };
         }
 
         template <typename... Args>
@@ -86,8 +122,8 @@ namespace async::details
                 return false;
             }
 
-            m_state->taskState.result.set_value(std::forward<T>(args)...);
-            m_state->completionState = task_completion_state::set;
+            m_state->result.set_value(std::forward<T>(args)...);
+            m_state->claim = task_completion_state::set;
             return try_complete(completionException);
         }
 
@@ -136,8 +172,8 @@ namespace async::details
                 return false;
             }
 
-            m_state->taskState.result.set_exception(exception);
-            m_state->completionState = task_completion_state::set;
+            m_state->result.set_exception(exception);
+            m_state->claim = task_completion_state::set;
             return try_complete(completionException);
         }
 
@@ -160,6 +196,12 @@ namespace async::details
         }
 
     private:
+        void swap(task_completion_source_core& other) noexcept
+        {
+            std::swap(m_state, other.m_state);
+            std::swap(m_scheduler, other.m_scheduler);
+        }
+
         void throw_if_empty() const
         {
             if (!m_state)
@@ -189,14 +231,14 @@ namespace async::details
             }
 
             task_completion_state expected{ task_completion_state::unset };
-            return m_state->completionState.compare_exchange_strong(expected, task_completion_state::setting);
+            return m_state->claim.compare_exchange_strong(expected, task_completion_state::setting);
         }
 
         // A source constructed with a scheduler never resumes the awaiter inline, so its completionException is always
         // left empty, even when it doesn't complete the task. Other sources leave it unchanged then, as in 1.3.0.
         void clear_if_constructed_with_scheduler(std::exception_ptr& completionException) const noexcept
         {
-            if (m_state && m_state->scheduler)
+            if (m_state && m_scheduler)
             {
                 completionException = {};
             }
@@ -206,22 +248,25 @@ namespace async::details
         // inline and returns false with any exception that resuming throws.
         bool try_complete(std::exception_ptr& exception) noexcept
         {
-            assert(m_state->completionState.load() == task_completion_state::set);
+            assert(m_state->claim.load() == task_completion_state::set);
             exception = {};
 
-            // Once the task is ready, its awaiter may destroy this source, so hold a reference for mark_ready and for
-            // the rest of this call.
-            const std::shared_ptr<completion_source_state<T>> state{ m_state };
-            const std::coroutine_handle<> possibleCompletion{ state->taskState.mark_ready() };
+            // Once the task is ready, its awaiter may destroy this source and every task, so read what's needed now,
+            // and keep the state's memory alive through mark_ready. After it, touch only locals.
+            task_state<T>* const state{ m_state };
+            const scheduler_ref scheduler{ m_scheduler };
+            state->add_weak();
+            const std::coroutine_handle<> possibleCompletion{ state->mark_ready() };
+            state->release_weak();
 
             if (!possibleCompletion)
             {
                 return true;
             }
 
-            if (state->scheduler)
+            if (scheduler)
             {
-                state->scheduler.post_or_terminate(possibleCompletion);
+                scheduler.post_or_terminate(possibleCompletion);
                 return true;
             }
 
@@ -238,7 +283,8 @@ namespace async::details
             return true;
         }
 
-        std::shared_ptr<completion_source_state<T>> m_state;
+        task_completion_source_state<T>* m_state;
+        scheduler_ref m_scheduler;
     };
 }
 

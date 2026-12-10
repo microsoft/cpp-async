@@ -2,11 +2,14 @@
 
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <coroutine>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -91,10 +94,119 @@ namespace async::details
         scheduler_ref scheduler;
     };
 
-    template <typename T>
-    struct task_state final
+    // The part of a task's state that doesn't depend on T.
+    //
+    // Two counts own the state, like a shared_ptr control block, but without its type erasure and weak_ptr::lock:
+    // - strong: the task and task_completion_source copies, which own the result. With none left, nothing can
+    //   observe the result, so the coroutine doesn't store it and doesn't resume a stored continuation.
+    // - weak: the coroutine's promise (until the coroutine frame is destroyed), one unit for all strong owners
+    //   together, and a completing task_completion_source while it completes. The state is freed, with the result, when
+    //   it reaches 0.
+    struct task_state_base
     {
+        // Destroys the state (including its result) and frees it. Set where T is complete, so tasks can be copied and
+        // destroyed where it isn't, as with a shared_ptr.
+        using destroy_function = void (*)(task_state_base*) noexcept;
+
+        task_state_base(std::uint32_t initialStrong, destroy_function destroy) noexcept :
+            stateOrCompletion{}, strong{ initialStrong }, weak{ 1 }, m_destroy{ destroy }
+        {
+        }
+
+        task_state_base(const task_state_base&) = delete;
+        task_state_base& operator=(const task_state_base&) = delete;
+
+        void add_strong() noexcept { strong.fetch_add(1, std::memory_order_relaxed); }
+
+        // For a caller that holds a strong reference: keeps the memory alive after that reference goes.
+        void add_weak() noexcept { weak.fetch_add(1, std::memory_order_relaxed); }
+
+        void release_strong() noexcept
+        {
+            // As libstdc++'s shared_ptr does, free without atomic read-modify-writes when the caller owns everything.
+            // Read strong first: strong == 1 means this is the last task or task_completion_source copy, and the
+            // acquire synchronizes with every earlier release. Only the holder of a strong reference takes another (by
+            // copying a task or a source, or by calling task()), so no other can be taken after this read. The
+            // coroutine's promise never takes one; it holds a weak reference until its frame is destroyed, which the
+            // read of weak below sees. A task_completion_source's weak reference while it completes is taken while
+            // that source still holds a strong reference, so it happens before this read and the read of weak below
+            // sees it, unless it's already released. (Reading weak first would miss a weak reference that a completing
+            // source takes between the two reads, before it releases its strong reference.)
+            if (strong.load(std::memory_order_acquire) == 1 && weak.load(std::memory_order_acquire) == 1)
+            {
+                m_destroy(this);
+                return;
+            }
+
+            if (strong.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            {
+                release_weak();
+            }
+        }
+
+        void release_weak() noexcept
+        {
+            // weak == 1 means the caller holds the only weak reference, so no strong owner (whose unit would count)
+            // and no promise is left to take another.
+            if (weak.load(std::memory_order_acquire) == 1 || weak.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            {
+                m_destroy(this);
+            }
+        }
+
+        [[nodiscard]] bool has_strong_owner() const noexcept { return strong.load(std::memory_order_acquire) != 0; }
+
+        // See task_state.
         atomic_acq_rel<void*> stateOrCompletion;
+        std::atomic<std::uint32_t> strong;
+        std::atomic<std::uint32_t> weak;
+
+    private:
+        destroy_function m_destroy;
+    };
+
+    // Allocates memory for a State (a task_state, or a type derived from it), aligned as it needs.
+    template <typename State>
+    void* allocate_state()
+    {
+        if constexpr (alignof(State) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        {
+            return ::operator new(sizeof(State), std::align_val_t{ alignof(State) });
+        }
+        else
+        {
+            return ::operator new(sizeof(State));
+        }
+    }
+
+    // The destroy function for a State constructed in memory from allocate_state<State>: destroys it (including its
+    // result) and frees it.
+    template <typename State>
+    void destroy_state(task_state_base* base) noexcept
+    {
+        State* const state{ static_cast<State*>(base) };
+        state->~State();
+
+        // Unsized, so it also builds without sized deallocation (for example, Clang's -fno-sized-deallocation).
+        if constexpr (alignof(State) > __STDCPP_DEFAULT_NEW_ALIGNMENT__)
+        {
+            ::operator delete(state, std::align_val_t{ alignof(State) });
+        }
+        else
+        {
+            ::operator delete(state);
+        }
+    }
+
+    // Not final: task_completion_source derives its state from this, to keep its claim in the same allocation.
+    template <typename T>
+    struct task_state : task_state_base
+    {
+        explicit task_state(std::uint32_t initialStrong) noexcept :
+            task_state{ initialStrong, &destroy_state<task_state> }
+        {
+        }
+
         awaitable_result<T> result;
 
         // Set by task<T>::resume_on while the state word is posting_state, and read by mark_ready only after it sees
@@ -115,11 +227,10 @@ namespace async::details
             }
         }
 
-        static std::shared_ptr<task_state> create_shared()
+        // Creates a state in its own allocation.
+        static task_state* create(std::uint32_t initialStrong)
         {
-            std::shared_ptr<task_state> result{ std::make_shared<task_state>() };
-            result->stateOrCompletion = result->running_state();
-            return result;
+            return ::new (allocate_state<task_state>()) task_state{ initialStrong };
         }
 
         [[nodiscard]] void* running_state() const noexcept { return const_cast<task_state*>(this); };
@@ -137,9 +248,10 @@ namespace async::details
             return const_cast<char*>(reinterpret_cast<const char*>(std::addressof(stateOrCompletion))) + offset;
         }
 
-        // The markers below are addresses inside stateOrCompletion itself (running_state is its first byte), so they
-        // differ from each other, from ready_state and done_state, and from any coroutine frame's address, without
-        // assuming anything about how frame addresses are aligned.
+        // The markers below are addresses inside stateOrCompletion itself, so they differ from each other, from
+        // running_state (this object's address, not inside stateOrCompletion's later bytes), ready_state and
+        // done_state, and from any coroutine frame's address, without assuming anything about how frame addresses are
+        // aligned.
 
         // Set by awaitable_get while it blocks on this state (see task_waiter below).
         [[nodiscard]] void* waiting_state() const noexcept { return marker(1); }
@@ -162,20 +274,28 @@ namespace async::details
                    value != waiting_state() && value != posting_state() && value != posted_state();
         }
 
+        // Publishes the result and returns the coroutine to resume, if any.
+        //
+        // This touches the state after the exchange, when an awaiter may already have consumed the result and
+        // released its references. So every caller must keep the memory alive for the whole call: the coroutine frame
+        // holds its weak reference until it's destroyed, and task_completion_source takes one while it completes.
         [[nodiscard]] std::coroutine_handle<> mark_ready() noexcept
         {
             // mark_ready() must not be called if the task state has already moved to "done".
             assert(!is_done());
+
+            // With no task or task_completion_source left, nothing can observe the result, and a stored continuation
+            // may belong to a coroutine that was destroyed while it held the last task, so don't resume it.
+            if (!has_strong_owner())
+            {
+                return std::coroutine_handle<>{};
+            }
 
             void* previousStateOrCompletion{ stateOrCompletion.exchange(ready_state()) };
 
 #if defined(__cpp_lib_atomic_wait)
             if (previousStateOrCompletion == waiting_state())
             {
-                // This touches the state after the exchange, when the waiter may already have returned and released
-                // its references. So every caller of mark_ready must hold its own strong reference to this state for
-                // the whole call: get_completion locks the promise's weak_ptr, and task_completion_source copies its
-                // shared_ptr.
                 stateOrCompletion.notify_all();
                 return std::coroutine_handle<>{};
             }
@@ -209,6 +329,13 @@ namespace async::details
                 return std::coroutine_handle<>{};
             }
         }
+
+    protected:
+        task_state(std::uint32_t initialStrong, destroy_function destroy) noexcept :
+            task_state_base{ initialStrong, destroy }, result{}
+        {
+            stateOrCompletion = running_state();
+        }
     };
 
     template <typename T>
@@ -220,16 +347,49 @@ namespace async
     template <typename T>
     struct task final
     {
-        explicit task(const std::shared_ptr<details::task_state<T>>& state) noexcept : m_state{ state } {}
+        // Takes ownership of one strong reference to state.
+        explicit task(details::task_state<T>* state) noexcept : m_state{ state } {}
+
+        task(const task& other) noexcept : m_state{ other.m_state }
+        {
+            if (m_state)
+            {
+                m_state->add_strong();
+            }
+        }
+
+        task(task&& other) noexcept : m_state{ std::exchange(other.m_state, nullptr) } {}
+
+        ~task() noexcept
+        {
+            if (m_state)
+            {
+                m_state->release_strong();
+            }
+        }
+
+        task& operator=(const task& other) noexcept
+        {
+            task copy{ other };
+            std::swap(m_state, copy.m_state);
+            return *this;
+        }
+
+        task& operator=(task&& other) noexcept
+        {
+            task moved{ std::move(other) };
+            std::swap(m_state, moved.m_state);
+            return *this;
+        }
 
         using promise_type = details::task_promise_type<T>;
 
         [[nodiscard]] bool await_ready() const noexcept
         {
-            void* currentStateOrCompletion{ m_state->stateOrCompletion };
+            void* currentStateOrCompletion{ state().stateOrCompletion };
 
-            return currentStateOrCompletion == m_state->ready_state() ||
-                   currentStateOrCompletion == m_state->done_state();
+            return currentStateOrCompletion == state().ready_state() ||
+                   currentStateOrCompletion == state().done_state();
         }
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) const
@@ -251,11 +411,11 @@ namespace async
 
         [[nodiscard]] T await_resume() const
         {
-            void* currentStateOrCompletion{ m_state->ready_state() };
+            void* currentStateOrCompletion{ state().ready_state() };
 
-            if (!m_state->stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, m_state->done_state()))
+            if (!state().stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, state().done_state()))
             {
-                if (currentStateOrCompletion == m_state->done_state())
+                if (currentStateOrCompletion == state().done_state())
                 {
                     throw std::runtime_error{ "task<T> may be co_awaited (or have await_resume() used) only once." };
                 }
@@ -267,7 +427,7 @@ namespace async
                 }
             }
 
-            return m_state->result();
+            return state().result();
         }
 
         ///
@@ -291,11 +451,11 @@ namespace async
         // Returns false if the task is already ready, and throws if it already has a continuation or is done.
         [[nodiscard]] bool try_set_continuation(void* continuation) const
         {
-            void* currentStateOrCompletion{ m_state->running_state() };
+            void* currentStateOrCompletion{ state().running_state() };
 
-            if (!m_state->stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, continuation))
+            if (!state().stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, continuation))
             {
-                if (currentStateOrCompletion != m_state->ready_state())
+                if (currentStateOrCompletion != state().ready_state())
                 {
                     throw std::runtime_error{ "task<T> may be co_awaited (or have await_suspend() used) only once." };
                 }
@@ -306,7 +466,14 @@ namespace async
             return true;
         }
 
-        std::shared_ptr<details::task_state<T>> m_state;
+        [[nodiscard]] details::task_state<T>& state() const noexcept
+        {
+            return *static_cast<details::task_state<T>*>(m_state);
+        }
+
+        // Only the part of the state that doesn't depend on T, so copying and destroying a task doesn't need a
+        // complete T (as with 1.x's shared_ptr).
+        details::task_state_base* m_state;
     };
 }
 
@@ -362,7 +529,7 @@ namespace async::details
         {
             m_continuation.handle = handle;
             const scheduler_ref scheduler{ m_continuation.scheduler };
-            task_state<T>& state{ *m_task.m_state };
+            task_state<T>& state{ m_task.state() };
             void* currentStateOrCompletion{ state.running_state() };
 
             // First claim the state, so a co_await that loses (and throws) never writes postedContinuation. Then write
@@ -408,7 +575,7 @@ namespace async::details
         {
             if (!awaitable.await_ready())
             {
-                const task_state<T>& state{ *awaitable.m_state };
+                const task_state<T>& state{ awaitable.state() };
 
                 if (awaitable.try_set_continuation(state.waiting_state()))
                 {
@@ -435,6 +602,7 @@ namespace async::details
 
         std::coroutine_handle<> await_suspend(std::coroutine_handle<> handle) const noexcept
         {
+            // This awaiter is in the frame, so copy the continuation before destroying the frame (#26).
             std::coroutine_handle<> temp = m_continuation;
             handle.destroy();
             return temp;
@@ -447,44 +615,44 @@ namespace async::details
     };
 
     template <typename T>
-    std::coroutine_handle<> get_completion(const std::weak_ptr<task_state<T>>& state) noexcept
+    struct task_promise_base
     {
-        std::shared_ptr<task_state<T>> sharedState{ state.lock() };
+        task_promise_base() noexcept = default;
 
-        if (sharedState)
+        task_promise_base(const task_promise_base&) = delete;
+        task_promise_base& operator=(const task_promise_base&) = delete;
+
+        // Runs when the coroutine frame is destroyed: at completion (see final_suspend), or when it's destroyed
+        // externally while suspended. Either way, any task copies keep the state.
+        ~task_promise_base() noexcept
         {
-            const std::coroutine_handle<> possibleCompletion{ sharedState->mark_ready() };
-
-            if (possibleCompletion)
+            if (m_state)
             {
-                return possibleCompletion;
+                m_state->release_weak();
             }
         }
 
-        return std::coroutine_handle<>{};
-    }
-
-    template <typename T>
-    struct task_promise_type final
-    {
-        task<T> get_return_object()
+        ::async::task<T> get_return_object()
         {
-            std::shared_ptr<task_state<T>> state{ task_state<T>::create_shared() };
-            m_state = std::weak_ptr{ state };
-            return task<T>{ std::move(state) };
+            // One strong reference for the task, and weak references for this promise and for the strong owners.
+            m_state = task_state<T>::create(1);
+            m_state->weak.store(2, std::memory_order_relaxed);
+            return ::async::task<T>{ m_state };
         }
 
         constexpr std::suspend_never initial_suspend() const noexcept { return {}; }
 
-        symmetric_transfer final_suspend() const noexcept { return symmetric_transfer{ get_completion(m_state) }; }
+        // The order matters (2cf711b, #26): mark_ready publishes the result while this promise still holds its weak
+        // reference; symmetric_transfer then copies the continuation out, destroys the frame (which releases that
+        // reference and may free the state), and resumes the copy. Nothing touches the promise or the state after
+        // the frame is destroyed.
+        symmetric_transfer final_suspend() const noexcept { return symmetric_transfer{ m_state->mark_ready() }; }
 
         void unhandled_exception() const noexcept
         {
-            std::shared_ptr<task_state<T>> state{ m_state.lock() };
-
-            if (state)
+            if (m_state->has_strong_owner())
             {
-                state->result.set_exception(std::current_exception());
+                m_state->result.set_exception(std::current_exception());
             }
             else
             {
@@ -492,51 +660,33 @@ namespace async::details
             }
         }
 
-        void return_value(T value) const noexcept
-        {
-            std::shared_ptr<task_state<T>> state{ m_state.lock() };
-
-            if (state)
-            {
-                state->result.set_value(std::forward<T>(value));
-            }
-        }
+    protected:
+        // With no task left, the result isn't stored. If the last task goes after this check, while the coroutine
+        // still runs (destroying its locals, say), the result is destroyed with the state, once the coroutine
+        // completes.
+        [[nodiscard]] task_state<T>& state_for_result() const noexcept { return *m_state; }
 
     private:
-        std::weak_ptr<task_state<T>> m_state;
+        task_state<T>* m_state{};
+    };
+
+    template <typename T>
+    struct task_promise_type final : task_promise_base<T>
+    {
+        void return_value(T value) const noexcept
+        {
+            task_state<T>& state{ this->state_for_result() };
+
+            if (state.has_strong_owner())
+            {
+                state.result.set_value(std::forward<T>(value));
+            }
+        }
     };
 
     template <>
-    struct task_promise_type<void> final
+    struct task_promise_type<void> final : task_promise_base<void>
     {
-        task<void> get_return_object()
-        {
-            std::shared_ptr<task_state<void>> state{ task_state<void>::create_shared() };
-            m_state = std::weak_ptr{ state };
-            return task<void>{ std::move(state) };
-        }
-
-        constexpr std::suspend_never initial_suspend() const noexcept { return {}; }
-
-        symmetric_transfer final_suspend() const noexcept { return symmetric_transfer{ get_completion(m_state) }; }
-
-        void unhandled_exception() const noexcept
-        {
-            std::shared_ptr<task_state<void>> state{ m_state.lock() };
-
-            if (state)
-            {
-                state->result = awaitable_result<void>{ std::current_exception() };
-            }
-            else
-            {
-                report_unobserved_exception(std::current_exception());
-            }
-        }
-
         constexpr void return_void() const noexcept {}
-
-    private:
-        std::weak_ptr<task_state<void>> m_state;
     };
 }
