@@ -21,6 +21,7 @@
 #include "async/task_completion_source.h"
 #include "allocation_counter.h"
 #include "incomplete_result.h"
+#include "manual_scheduler.h"
 
 struct incomplete_result final
 {
@@ -97,6 +98,29 @@ namespace
         (void)co_await awaitable;
         resumed = true;
     }
+
+    owned_coroutine owned_co_await_void(async::task<void> awaitable, bool& resumed)
+    {
+        co_await awaitable;
+        resumed = true;
+    }
+
+    owned_coroutine owned_co_await_resume_on(async::task<int> awaitable, manual_scheduler& scheduler, bool& resumed)
+    {
+        (void)co_await awaitable.resume_on(scheduler);
+        resumed = true;
+    }
+
+    // Awaits the caller's object itself, so the test can reassign or move from it while the coroutine is suspended.
+    template <typename Awaitable>
+    owned_coroutine owned_co_await_lvalue(Awaitable& awaitable, bool& resumed)
+    {
+        (void)co_await awaitable;
+        resumed = true;
+    }
+
+    using task_int_resume_on_type =
+        decltype(std::declval<async::task<int>&>().resume_on(std::declval<manual_scheduler&>()));
 }
 
 #if defined(CPP_ASYNC_TEST_COUNT_ALLOCATIONS)
@@ -132,6 +156,206 @@ TEST_CASE("task<T> does not resume an awaiting coroutine destroyed while holding
 
     // Assert
     REQUIRE(!resumed);
+}
+
+TEST_CASE("task<T> does not resume an awaiting coroutine destroyed while another copy of the task exists")
+{
+    // Arrange
+    std::coroutine_handle<> producer{};
+    async::task<int> task{ value_after_suspend_into(&producer, 123) };
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await(task, resumed) };
+    REQUIRE(!awaiting.handle.done());
+
+    // Act
+    awaiting.handle.destroy();
+    producer.resume();
+
+    // Assert
+    REQUIRE(!resumed);
+    REQUIRE(task.await_ready());
+    REQUIRE(task.await_resume() == 123);
+}
+
+TEST_CASE("task_completion_source<T> does not resume an awaiting coroutine destroyed while suspended on its task")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await(promise.task(), resumed) };
+    REQUIRE(!awaiting.handle.done());
+
+    // Act
+    awaiting.handle.destroy();
+    promise.set_value(123);
+
+    // Assert
+    REQUIRE(!resumed);
+}
+
+TEST_CASE("task_completion_source<void> does not resume an awaiting coroutine destroyed while suspended on its task")
+{
+    // Arrange
+    async::task_completion_source<void> promise{};
+    async::task<void> task{ promise.task() };
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await_void(task, resumed) };
+    REQUIRE(!awaiting.handle.done());
+
+    // Act
+    awaiting.handle.destroy();
+    promise.set_value();
+
+    // Assert
+    REQUIRE(!resumed);
+    REQUIRE(task.await_ready());
+    REQUIRE_NOTHROW(task.await_resume());
+}
+
+TEST_CASE("task<T>.resume_on() does not post an awaiting coroutine destroyed before the task completes")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{};
+    async::task<int> task{ promise.task() };
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await_resume_on(task, scheduler, resumed) };
+    REQUIRE(!awaiting.handle.done());
+
+    // Act
+    awaiting.handle.destroy();
+    promise.set_value(123);
+
+    // Assert
+    REQUIRE(scheduler.pending() == 0);
+    REQUIRE(!resumed);
+    REQUIRE(task.await_resume() == 123);
+}
+
+TEST_CASE("task<T> does not resume an awaiting coroutine destroyed after the awaited task variable is reassigned")
+{
+    // Arrange
+    async::task_completion_source<int> original{};
+    async::task_completion_source<int> other{};
+    async::task<int> task{ original.task() };
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await_lvalue(task, resumed) };
+    REQUIRE(!awaiting.handle.done());
+    task = other.task();
+
+    // Act
+    awaiting.handle.destroy();
+    original.set_value(123);
+
+    // Assert
+    REQUIRE(!resumed);
+    REQUIRE(!task.await_ready());
+}
+
+TEST_CASE("task<T> does not resume an awaiting coroutine destroyed after the awaited task variable is moved from")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task<int> task{ promise.task() };
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await_lvalue(task, resumed) };
+    REQUIRE(!awaiting.handle.done());
+    async::task<int> moved{ std::move(task) };
+
+    // Act
+    awaiting.handle.destroy();
+    promise.set_value(123);
+
+    // Assert
+    REQUIRE(!resumed);
+    REQUIRE(moved.await_resume() == 123);
+}
+
+TEST_CASE("task<T> resumes an awaiting coroutine with the original task's result after the variable is reassigned")
+{
+    // Arrange
+    async::task_completion_source<int> original{};
+    async::task_completion_source<int> other{};
+    async::task<int> task{ original.task() };
+    std::optional<int> value{};
+    owned_coroutine awaiting{ [](async::task<int>& awaitable, std::optional<int>& result) -> owned_coroutine {
+        result = co_await awaitable;
+    }(task, value) };
+    task = other.task();
+
+    // Act
+    original.set_value(123);
+
+    // Assert
+    REQUIRE(awaiting.handle.done());
+    REQUIRE(value == 123);
+    REQUIRE(!task.await_ready());
+    awaiting.handle.destroy();
+}
+
+TEST_CASE("task<T>.resume_on() does not post an awaiting coroutine destroyed after the awaitable is reassigned")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> original{};
+    async::task_completion_source<int> other{};
+    task_int_resume_on_type awaitable{ original.task().resume_on(scheduler) };
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await_lvalue(awaitable, resumed) };
+    REQUIRE(!awaiting.handle.done());
+    awaitable = other.task().resume_on(scheduler);
+
+    // Act
+    awaiting.handle.destroy();
+    original.set_value(123);
+
+    // Assert
+    REQUIRE(scheduler.pending() == 0);
+    REQUIRE(!resumed);
+}
+
+TEST_CASE("task<T>.resume_on() does not post an awaiting coroutine destroyed after the awaitable is moved from")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{};
+    task_int_resume_on_type awaitable{ promise.task().resume_on(scheduler) };
+    bool resumed{ false };
+    owned_coroutine awaiting{ owned_co_await_lvalue(awaitable, resumed) };
+    REQUIRE(!awaiting.handle.done());
+    task_int_resume_on_type moved{ std::move(awaitable) };
+
+    // Act
+    awaiting.handle.destroy();
+    promise.set_value(123);
+
+    // Assert
+    REQUIRE(scheduler.pending() == 0);
+    REQUIRE(!resumed);
+}
+
+TEST_CASE("task<T>.resume_on() resumes an awaiting coroutine with the original task's result after the awaitable is "
+          "reassigned")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> original{};
+    async::task_completion_source<int> other{};
+    task_int_resume_on_type awaitable{ original.task().resume_on(scheduler) };
+    std::optional<int> value{};
+    owned_coroutine awaiting{ [](task_int_resume_on_type& resumeOn, std::optional<int>& result) -> owned_coroutine {
+        result = co_await resumeOn;
+    }(awaitable, value) };
+    awaitable = other.task().resume_on(scheduler);
+    original.set_value(123);
+
+    // Act
+    scheduler.run_all();
+
+    // Assert
+    REQUIRE(awaiting.handle.done());
+    REQUIRE(value == 123);
+    awaiting.handle.destroy();
 }
 
 TEST_CASE("task<T> copies and assignments share one result")

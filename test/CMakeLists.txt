@@ -53,7 +53,8 @@ add_executable(cpp-async-tests
     task_completion_source_tests.cpp
     task_state_tests.cpp
     task_tests.cpp
-    to_future_tests.cpp)
+    to_future_tests.cpp
+    user_operator_co_await_task.cpp)
 target_link_libraries(cpp-async-tests PRIVATE cpp-async-test-options Catch2::Catch2)
 
 # The allocation-counting tests replace the global operator new and delete, which the sanitizer runtimes also replace.

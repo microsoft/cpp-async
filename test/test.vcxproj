@@ -179,6 +179,7 @@
     <ClCompile Include="task_state_tests.cpp" />
     <ClCompile Include="task_tests.cpp" />
     <ClCompile Include="to_future_tests.cpp" />
+    <ClCompile Include="user_operator_co_await_task.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="allocation_counter.h" />

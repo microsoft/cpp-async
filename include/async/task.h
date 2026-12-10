@@ -81,6 +81,9 @@ namespace async::details
     struct task_waiter;
 
     template <typename T>
+    struct task_awaiter;
+
+    template <typename T>
     struct task_resume_on;
 
     template <typename T>
@@ -97,8 +100,9 @@ namespace async::details
     // The part of a task's state that doesn't depend on T.
     //
     // Two counts own the state, like a shared_ptr control block, but without its type erasure and weak_ptr::lock:
-    // - strong: the task and task_completion_source copies, which own the result. With none left, nothing can
-    //   observe the result, so the coroutine doesn't store it and doesn't resume a stored continuation.
+    // - strong: the task and task_completion_source copies, which own the result, and the awaiter of a co_await on
+    //   the task while its coroutine is suspended. With none left, nothing can observe the result, so the coroutine
+    //   doesn't store it and doesn't resume a stored continuation.
     // - weak: the coroutine's promise (until the coroutine frame is destroyed), one unit for all strong owners
     //   together, and a completing task_completion_source while it completes. The state is freed, with the result, when
     //   it reaches 0.
@@ -126,12 +130,13 @@ namespace async::details
             // As libstdc++'s shared_ptr does, free without atomic read-modify-writes when the caller owns everything.
             // Read strong first: strong == 1 means this is the last task or task_completion_source copy, and the
             // acquire synchronizes with every earlier release. Only the holder of a strong reference takes another (by
-            // copying a task or a source, or by calling task()), so no other can be taken after this read. The
-            // coroutine's promise never takes one; it holds a weak reference until its frame is destroyed, which the
-            // read of weak below sees. A task_completion_source's weak reference while it completes is taken while
-            // that source still holds a strong reference, so it happens before this read and the read of weak below
-            // sees it, unless it's already released. (Reading weak first would miss a weak reference that a completing
-            // source takes between the two reads, before it releases its strong reference.)
+            // copying a task or a source, by calling task(), or in a co_await that suspends on the task it holds), so
+            // no other can be taken after this read. The coroutine's promise never takes one; it holds a weak reference
+            // until its frame is destroyed, which the read of weak below sees. A task_completion_source's weak
+            // reference while it completes is taken while that source still holds a strong reference, so it happens
+            // before this read and the read of weak below sees it, unless it's already released. (Reading weak first
+            // would miss a weak reference that a completing source takes between the two reads, before it releases its
+            // strong reference.)
             if (strong.load(std::memory_order_acquire) == 1 && weak.load(std::memory_order_acquire) == 1)
             {
                 m_destroy(this);
@@ -384,13 +389,7 @@ namespace async
 
         using promise_type = details::task_promise_type<T>;
 
-        [[nodiscard]] bool await_ready() const noexcept
-        {
-            void* currentStateOrCompletion{ state().stateOrCompletion };
-
-            return currentStateOrCompletion == state().ready_state() ||
-                   currentStateOrCompletion == state().done_state();
-        }
+        [[nodiscard]] bool await_ready() const noexcept { return ready(state()); }
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle) const
         {
@@ -409,26 +408,7 @@ namespace async
             return try_set_continuation(handleAddress);
         }
 
-        [[nodiscard]] T await_resume() const
-        {
-            void* currentStateOrCompletion{ state().ready_state() };
-
-            if (!state().stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, state().done_state()))
-            {
-                if (currentStateOrCompletion == state().done_state())
-                {
-                    throw std::runtime_error{ "task<T> may be co_awaited (or have await_resume() used) only once." };
-                }
-                else
-                {
-                    throw std::runtime_error{
-                        "task<T>.await_resume() may not be called before await_ready() returns true."
-                    };
-                }
-            }
-
-            return state().result();
-        }
+        [[nodiscard]] T await_resume() const { return resume(state()); }
 
         ///
         /// Returns an awaitable that gives the same result as co_await on this task, but always resumes the awaiting
@@ -446,6 +426,9 @@ namespace async
         friend struct details::task_waiter;
 
         template <typename>
+        friend struct details::task_awaiter;
+
+        template <typename>
         friend struct details::task_resume_on_awaiter;
 
         // Returns false if the task is already ready, and throws if it already has a continuation or is done.
@@ -457,13 +440,46 @@ namespace async
             {
                 if (currentStateOrCompletion != state().ready_state())
                 {
-                    throw std::runtime_error{ "task<T> may be co_awaited (or have await_suspend() used) only once." };
+                    throw_already_awaited();
                 }
 
                 return false;
             }
 
             return true;
+        }
+
+        [[noreturn]] static void throw_already_awaited()
+        {
+            throw std::runtime_error{ "task<T> may be co_awaited (or have await_suspend() used) only once." };
+        }
+
+        [[nodiscard]] static bool ready(const details::task_state<T>& state) noexcept
+        {
+            void* currentStateOrCompletion{ state.stateOrCompletion };
+
+            return currentStateOrCompletion == state.ready_state() || currentStateOrCompletion == state.done_state();
+        }
+
+        [[nodiscard]] static T resume(details::task_state<T>& state)
+        {
+            void* currentStateOrCompletion{ state.ready_state() };
+
+            if (!state.stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, state.done_state()))
+            {
+                if (currentStateOrCompletion == state.done_state())
+                {
+                    throw std::runtime_error{ "task<T> may be co_awaited (or have await_resume() used) only once." };
+                }
+                else
+                {
+                    throw std::runtime_error{
+                        "task<T>.await_resume() may not be called before await_ready() returns true."
+                    };
+                }
+            }
+
+            return state.result();
         }
 
         [[nodiscard]] details::task_state<T>& state() const noexcept
@@ -492,6 +508,140 @@ namespace async::details
     template <typename T>
     inline constexpr bool is_task_v{ is_task<T>::value };
 
+    // Releases a strong reference to a task's state, if any, when it goes out of scope.
+    struct strong_reference_release final
+    {
+        explicit strong_reference_release(task_state_base* state) noexcept : m_state{ state } {}
+
+        strong_reference_release(const strong_reference_release&) = delete;
+        strong_reference_release& operator=(const strong_reference_release&) = delete;
+
+        ~strong_reference_release() noexcept
+        {
+            if (m_state)
+            {
+                m_state->release_strong();
+            }
+        }
+
+    private:
+        task_state_base* m_state;
+    };
+
+    // The awaiter for co_await on a task<T>, in the awaiting coroutine's frame. It refers to the task's state, not to
+    // the task object, which the awaiting code may reassign or destroy while the coroutine is suspended. Before it
+    // publishes the coroutine as the task's continuation, it takes a strong reference to the state, which it releases
+    // in await_resume or its destructor. A co_await that doesn't suspend uses the state while the task object is still
+    // unchanged, so it takes no reference.
+    //
+    // If the awaiting coroutine is destroyed while it's suspended here (by a coroutine type that owns its frame, say),
+    // this awaiter is destroyed with the frame while the coroutine may still be the task's continuation. Then its
+    // destructor puts the state word back to running, so completion doesn't resume the destroyed frame, and another
+    // copy of the task can still be awaited. If completion has already taken the coroutine out of the state word (the
+    // destruction raced completion, or a task_completion_source constructed with a scheduler has posted it), the
+    // exchange fails and nothing can be done here: the caller must not destroy a coroutine that something else is about
+    // to resume, and a scheduler that destroys a posted coroutine instead of resuming it is fine.
+    template <typename T>
+    struct task_awaiter final
+    {
+        explicit task_awaiter(const ::async::task<T>& task) noexcept : m_state{ &task.state() } {}
+
+        task_awaiter(task_awaiter&& other) noexcept :
+            m_state{ other.m_state },
+            m_continuation{ std::exchange(other.m_continuation, nullptr) },
+            m_reference{ std::exchange(other.m_reference, nullptr) }
+        {
+        }
+
+        task_awaiter(const task_awaiter&) = delete;
+        task_awaiter& operator=(const task_awaiter&) = delete;
+        task_awaiter& operator=(task_awaiter&&) = delete;
+
+        ~task_awaiter() noexcept
+        {
+            if (m_continuation != nullptr)
+            {
+                void* expected{ m_continuation };
+                static_cast<void>(
+                    m_state->stateOrCompletion.compare_exchange_strong(expected, m_state->running_state()));
+            }
+
+            const strong_reference_release release{ m_reference };
+        }
+
+        [[nodiscard]] bool await_ready() const noexcept { return ::async::task<T>::ready(*m_state); }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> handle)
+        {
+            void* const handleAddress{ handle.address() };
+
+            // See task<T>::await_suspend.
+            if (handleAddress == nullptr)
+            {
+                return false;
+            }
+
+            // Hold the state and record the continuation before publishing it: once the exchange succeeds, another
+            // thread may resume the coroutine, which destroys this awaiter, so after that this touches nothing.
+            task_state<T>& state{ *m_state };
+            state.add_strong();
+            m_reference = m_state;
+            m_continuation = handleAddress;
+            void* currentStateOrCompletion{ state.running_state() };
+
+            if (state.stateOrCompletion.compare_exchange_strong(currentStateOrCompletion, handleAddress))
+            {
+                return true;
+            }
+
+            m_continuation = nullptr;
+            const strong_reference_release release{ std::exchange(m_reference, nullptr) };
+
+            if (currentStateOrCompletion != state.ready_state())
+            {
+                ::async::task<T>::throw_already_awaited();
+            }
+
+            return false;
+        }
+
+        T await_resume()
+        {
+            m_continuation = nullptr;
+            const strong_reference_release release{ std::exchange(m_reference, nullptr) };
+            return ::async::task<T>::resume(*m_state);
+        }
+
+    private:
+        task_state<T>* m_state;
+
+        // The awaiting coroutine's address while it may be the task's continuation, or nullptr.
+        void* m_continuation{};
+
+        // m_state while this holds a strong reference to it, or nullptr.
+        task_state_base* m_reference{};
+    };
+}
+
+namespace async
+{
+    ///
+    /// Returns the awaiter that co_await uses for a task, with the same results and exceptions as the task's
+    /// await_ready, await_suspend and await_resume members. If the awaiting coroutine is destroyed while it's
+    /// suspended on the task, and completion hasn't started resuming it, the awaiter takes the coroutine back out of
+    /// the task, so completing the task doesn't resume it. It's a function template, found through the task's
+    /// namespace, so a non-template operator co_await that a user declares for a particular task type is preferred
+    /// over it, as it was before task<T> had one.
+    ///
+    template <typename T>
+    [[nodiscard]] details::task_awaiter<T> operator co_await(const task<T>& awaitable) noexcept
+    {
+        return details::task_awaiter<T>{ awaitable };
+    }
+}
+
+namespace async::details
+{
     // The awaitable that task<T>::resume_on returns. Each co_await on it gets its own awaiter, and so its own
     // posted_continuation: a co_await that throws because the task already has a continuation never touches the one
     // that another co_await published.
@@ -513,14 +663,46 @@ namespace async::details
         scheduler_ref m_scheduler;
     };
 
-    // The awaiter for one co_await on a task_resume_on. It refers to the task_resume_on's task, which outlives the
-    // co_await expression.
+    // The awaiter for one co_await on a task_resume_on. Like task_awaiter, it refers to the task's state rather than to
+    // the task_resume_on's task, which the awaiting code may reassign or destroy while the coroutine is suspended, and
+    // it holds a strong reference to the state from await_suspend until await_resume or its destructor. (It always
+    // suspends.)
+    //
+    // Like task_awaiter, if the awaiting coroutine is destroyed while its continuation is published (the state word is
+    // posted_state), the destructor puts the state word back to running, so completion doesn't post the destroyed
+    // coroutine. Once the coroutine has been posted, nothing can take it back from the scheduler.
     template <typename T>
     struct task_resume_on_awaiter final
     {
         task_resume_on_awaiter(const ::async::task<T>& task, scheduler_ref scheduler) noexcept :
-            m_task{ task }, m_continuation{ std::coroutine_handle<>{}, scheduler }
+            m_state{ &task.state() }, m_continuation{ std::coroutine_handle<>{}, scheduler }
         {
+        }
+
+        task_resume_on_awaiter(task_resume_on_awaiter&& other) noexcept :
+            m_state{ other.m_state },
+            m_continuation{ other.m_continuation },
+            m_reference{ std::exchange(other.m_reference, nullptr) },
+            m_published{ std::exchange(other.m_published, false) }
+        {
+        }
+
+        task_resume_on_awaiter(const task_resume_on_awaiter&) = delete;
+        task_resume_on_awaiter& operator=(const task_resume_on_awaiter&) = delete;
+        task_resume_on_awaiter& operator=(task_resume_on_awaiter&&) = delete;
+
+        ~task_resume_on_awaiter() noexcept
+        {
+            if (m_published)
+            {
+                // posted_state can only be this awaiter's: no other continuation can be published until the state
+                // word goes back to running, which only this does.
+                void* expected{ m_state->posted_state() };
+                static_cast<void>(
+                    m_state->stateOrCompletion.compare_exchange_strong(expected, m_state->running_state()));
+            }
+
+            const strong_reference_release release{ m_reference };
         }
 
         [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
@@ -529,7 +711,9 @@ namespace async::details
         {
             m_continuation.handle = handle;
             const scheduler_ref scheduler{ m_continuation.scheduler };
-            task_state<T>& state{ m_task.state() };
+            task_state<T>& state{ *m_state };
+            state.add_strong();
+            m_reference = m_state;
             void* currentStateOrCompletion{ state.running_state() };
 
             // First claim the state, so a co_await that loses (and throws) never writes postedContinuation. Then write
@@ -540,6 +724,7 @@ namespace async::details
             {
                 state.postedContinuation = &m_continuation;
                 void* postingState{ state.posting_state() };
+                m_published = true;
 
                 if (state.stateOrCompletion.compare_exchange_strong(postingState, state.posted_state()))
                 {
@@ -548,21 +733,34 @@ namespace async::details
                 }
 
                 // The task completed while this was publishing, and mark_ready left posting the coroutine to this.
+                m_published = false;
             }
             else if (currentStateOrCompletion != state.ready_state() && currentStateOrCompletion != state.done_state())
             {
-                throw std::runtime_error{ "task<T> may be co_awaited (or have await_suspend() used) only once." };
+                const strong_reference_release release{ std::exchange(m_reference, nullptr) };
+                ::async::task<T>::throw_already_awaited();
             }
 
             // The task has already completed (or, if it's done, await_resume throws as it does for co_await).
             scheduler.post_or_terminate(handle);
         }
 
-        T await_resume() const { return m_task.await_resume(); }
+        T await_resume()
+        {
+            m_published = false;
+            const strong_reference_release release{ std::exchange(m_reference, nullptr) };
+            return ::async::task<T>::resume(*m_state);
+        }
 
     private:
-        const ::async::task<T>& m_task;
+        task_state<T>* m_state;
         posted_continuation m_continuation;
+
+        // m_state while this holds a strong reference to it, or nullptr.
+        task_state_base* m_reference{};
+
+        // Whether this awaiter's continuation is, or may be, published in the state word (as posted_state).
+        bool m_published{};
     };
 
 #if defined(__cpp_lib_atomic_wait)

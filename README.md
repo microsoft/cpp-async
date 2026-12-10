@@ -122,13 +122,14 @@ task<T> supports the following return types:
 
 A caller may only co_await a task<T> once, and the result of the task is moved out when returning from co_await.
 
-When working with the task<T> directly (rather than only passing it directly to co_await), a caller may cancel execution
-of any code that would resume after the task completes by destructing the task. (Destructing the task does not stop the
-task's coroutine from running, just any continuation that would run after the task's coroutine completes.) As a result,
-an exception thrown from a task will be ignored if no caller consumes the task's result. (A caller can avoid this
-behavior by consuming the task's result and handling the exception differently; for example by co_awaiting the task from
-another coroutine and calling std::terminate when it throws.) To log or crash on such exceptions instead, set a handler;
-see set_unobserved_exception_handler() below.
+Destroying a task<T>, or every copy of it, doesn't stop the task's coroutine, and doesn't cancel a coroutine already
+suspended in co_await on it: that co_await holds its own reference to the task's result and resumes when the task
+completes. To cancel work, pass it a std::stop_token; see Cancellation below.
+
+If every copy of a task is destroyed before anything consumes its result, an exception thrown from the task is ignored.
+(A caller can avoid this by consuming the task's result and handling the exception differently; for example by
+co_awaiting the task from another coroutine and calling std::terminate when it throws.) To log or crash on such
+exceptions instead, set a handler; see set_unobserved_exception_handler() below.
 
 Internally, task<T> destroys the coroutine frame as soon as the coroutine completes; it does not wait until the task has
 destructed (which would only be after executing any code that will run next). Both options here involve tradeoffs; the
@@ -153,6 +154,19 @@ inline async::task<void> update_ui_async(ui_thread_scheduler& uiThread)
     /* runs on the UI thread, wherever read_async completed */
 }
 ```
+
+A coroutine suspended in co_await on a task<T> may be destroyed while it's suspended (for example, through its
+coroutine_handle, by a coroutine type that owns its frame), as long as nothing completes the task at the same time.
+Completing the task afterward doesn't resume the destroyed coroutine, and the task isn't consumed, so another copy of it
+can still be awaited. The same holds for co_await task.resume_on(scheduler) until the task completes. It doesn't hold:
+* once the coroutine has been posted to a scheduler (by resume_on, or by a task_completion_source constructed with a
+  scheduler), since nothing can take a posted coroutine back; the scheduler may still destroy it instead of resuming it;
+* for code that calls the task's await_suspend directly rather than using co_await; or
+* when the coroutine is destroyed on one thread while the task completes on another.
+
+While a coroutine is suspended in co_await on a task (or on task.resume_on(scheduler)), the task object it awaits may be
+reassigned, moved from or destroyed: the coroutine still gets that task's result, and destroying the coroutine is still
+safe as above.
 
 Example usage:
 ```c++

@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <deque>
 #include <exception>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,7 @@
 #include "async/awaitable_then.h"
 #include "async/task.h"
 #include "async/task_completion_source.h"
+#include "async/to_future.h"
 #include "async/event_signal.h"
 #include "allocation_counter.h"
 #include "awaitable_value_throws.h"
@@ -1262,6 +1264,31 @@ TEST_CASE("task<T>.resume_on() awaitable works with awaitable_resume_t, awaitabl
     // Assert
     REQUIRE(getValue == expected);
     REQUIRE(thenValue == expected);
+}
+
+TEST_CASE("task<T> works with awaitable_resume_t, awaitable_then and to_future through its operator co_await")
+{
+    // Arrange
+    static_assert(std::is_same_v<async::awaitable_resume_t<async::task<int>>, int>);
+    static_assert(std::is_same_v<async::awaitable_resume_t<async::task<int>&>, int>);
+    static_assert(std::is_same_v<async::awaitable_resume_t<const async::task<int>&>, int>);
+    static_assert(std::is_same_v<async::awaitable_resume_t<async::task<int&>>, int&>);
+    static_assert(std::is_same_v<async::awaitable_resume_t<async::task<void>>, void>);
+    constexpr int expected{ 123 };
+    async::task_completion_source<int> thenPromise{};
+    std::optional<int> thenValue{};
+    async::task_completion_source<int> futurePromise{};
+
+    // Act
+    async::awaitable_then(
+        thenPromise.task(), [&thenValue](async::awaitable_result<int> result) { thenValue = result(); });
+    std::future<int> future{ async::to_future(futurePromise.task()) };
+    thenPromise.set_value(expected);
+    futurePromise.set_value(expected);
+
+    // Assert
+    REQUIRE(thenValue == expected);
+    REQUIRE(future.get() == expected);
 }
 
 #if defined(CPP_ASYNC_TEST_COUNT_ALLOCATIONS)

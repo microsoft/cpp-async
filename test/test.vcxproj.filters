@@ -45,6 +45,9 @@
     <ClCompile Include="to_future_tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="user_operator_co_await_task.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="task_canceled_tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
