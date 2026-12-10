@@ -1,11 +1,15 @@
 // © Microsoft Corporation. All rights reserved.
 
+#include <atomic>
+#include <optional>
 #include <catch2/catch.hpp>
 #include "async/task_completion_source.h"
 #include "async/event_signal.h"
 #include "async/task.h"
+#include "manual_scheduler.h"
 #include "no_default_constructor_move_only.h"
 #include "simplejthread.h"
+#include "unobserved_exception_handler_spy.h"
 
 TEST_CASE("task_completion_source<void>.task() starts as not ready")
 {
@@ -231,21 +235,74 @@ namespace
         std::coroutine_handle<promise_type> m_handle;
     };
 
+    // Counts destructions of a local that the co_await_*_propagates_unhandled_exception coroutines below keep across
+    // their co_await, to check that each is destroyed once.
+    int g_awaitingLocalDestructions{};
+
+    struct count_destruction final
+    {
+        count_destruction() noexcept = default;
+
+        count_destruction(const count_destruction&) = delete;
+        count_destruction& operator=(const count_destruction&) = delete;
+
+        ~count_destruction() { ++g_awaitingLocalDestructions; }
+    };
+
+    // Read through a volatile, so the compiler can't see that suspend_and_resume never suspends.
+    volatile bool g_suspendAndResumeSuspends{ false };
+
+    // A suspend point that continues at once. Clang (LLVM issue 61900, seen with Clang 18 at -O2 and above) doesn't
+    // record the final suspend point when unhandled_exception throws, so destroying the coroutine afterward runs the
+    // cleanup for its last suspend point, destroying again every object that was live there. So the coroutines below
+    // end the scope of their locals and then pass this suspend point, with nothing live, before they throw. (If the
+    // compiler could see that it never suspends, it could drop the suspend point.)
+    struct suspend_and_resume final
+    {
+        [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<>) const noexcept { return g_suspendAndResumeSuspends; }
+
+        constexpr void await_resume() const noexcept {}
+    };
+
     propagates_unhandled_exception_task co_await_void_propagates_unhandled_exception(
         async::task<void>&& awaitable, std::exception_ptr exception)
     {
-        async::task<void> capturedAwaitable{ std::move(awaitable) };
-
-        try
         {
-            co_await std::move(capturedAwaitable);
-        }
-        catch (...)
-        {
+            count_destruction counted{};
+            async::task<void> capturedAwaitable{ std::move(awaitable) };
+
+            try
+            {
+                co_await std::move(capturedAwaitable);
+            }
+            catch (...)
+            {
+            }
         }
 
+        co_await suspend_and_resume{};
         std::rethrow_exception(exception);
     }
+}
+
+TEST_CASE("task_completion_source<void> awaiter whose unhandled_exception throws destroys its locals once")
+{
+    // Arrange
+    async::task_completion_source<void> promise{};
+    const int destructionsBefore{ g_awaitingLocalDestructions };
+
+    // Act
+    {
+        propagates_unhandled_exception_task awaiter{ co_await_void_propagates_unhandled_exception(
+            promise.task(), std::make_exception_ptr(std::runtime_error{ "" })) };
+        std::exception_ptr ignore{};
+        std::ignore = promise.try_set_value(ignore);
+    }
+
+    // Assert
+    REQUIRE(g_awaitingLocalDestructions == destructionsBefore + 1);
 }
 
 TEST_CASE("task_completion_source<void>.try_set_value() returns false when completion unhandled_exception throws")
@@ -928,18 +985,40 @@ namespace
     propagates_unhandled_exception_task co_await_value_propagates_unhandled_exception(
         async::task<int>&& awaitable, std::exception_ptr exception)
     {
-        async::task<int> capturedAwaitable{ std::move(awaitable) };
-
-        try
         {
-            std::ignore = co_await std::move(capturedAwaitable);
-        }
-        catch (...)
-        {
+            count_destruction counted{};
+            async::task<int> capturedAwaitable{ std::move(awaitable) };
+
+            try
+            {
+                std::ignore = co_await std::move(capturedAwaitable);
+            }
+            catch (...)
+            {
+            }
         }
 
+        co_await suspend_and_resume{};
         std::rethrow_exception(exception);
     }
+}
+
+TEST_CASE("task_completion_source<T> awaiter whose unhandled_exception throws destroys its locals once")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    const int destructionsBefore{ g_awaitingLocalDestructions };
+
+    // Act
+    {
+        propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+            promise.task(), std::make_exception_ptr(std::runtime_error{ "" })) };
+        std::exception_ptr ignore{};
+        std::ignore = promise.try_set_value(123, ignore);
+    }
+
+    // Assert
+    REQUIRE(g_awaitingLocalDestructions == destructionsBefore + 1);
 }
 
 TEST_CASE("task_completion_source<T>.try_set_value() returns false when completion unhandled_exception throws")
@@ -1149,6 +1228,26 @@ TEST_CASE("task_completion_source<T>.set_exception() throws if called a second t
     // Act & Assert
     REQUIRE_THROWS_MATCHES(promise.set_exception(exception), std::runtime_error,
         Catch::Matchers::Message("The task_completion_source<T> has already been completed."));
+}
+
+TEST_CASE("task_completion_source<T>.set_exception() calls the unobserved exception handler when its task is never "
+          "awaited")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+    std::runtime_error expected{ "expected" };
+
+    // Act
+    {
+        async::task_completion_source<int> promise{};
+        async::task<int> task{ promise.task() };
+        promise.set_exception(std::make_exception_ptr(expected));
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 1);
+    REQUIRE_THROWS_MATCHES(
+        std::rethrow_exception(spy.exception()), std::runtime_error, Catch::Matchers::Message(expected.what()));
 }
 
 TEST_CASE("task_completion_source<T>.try_set_exception() returns false if the exception_ptr is empty")
@@ -1858,4 +1957,448 @@ TEST_CASE("task_completion_source<T>.try_set_value() returns false when another 
     resumeMove.set();
     moveDone.wait_for_or_throw(std::chrono::seconds{ 1 });
     REQUIRE(!result);
+}
+
+namespace
+{
+    template <typename T>
+    async::task<void> co_await_value_store_result(
+        async::task<T>&& awaitable, std::optional<T>& value, std::exception_ptr& exception)
+    {
+        async::task<T> capturedAwaitable{ std::move(awaitable) };
+
+        try
+        {
+            value = co_await std::move(capturedAwaitable);
+        }
+        catch (...)
+        {
+            exception = std::current_exception();
+        }
+    }
+}
+
+static_assert(async::details::is_scheduler_v<manual_scheduler>);
+static_assert(!async::details::is_scheduler_v<int>);
+
+TEST_CASE("task_completion_source<T> copy completes the same task")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task<int> task{ promise.task() };
+    async::task_completion_source<int> copy{ promise };
+    constexpr int expected{ 123 };
+
+    // Act
+    copy.set_value(expected);
+
+    // Assert
+    REQUIRE(task.await_resume() == expected);
+}
+
+TEST_CASE("task_completion_source<T> copy try_set_value() returns false after the original completed")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task<int> task{ promise.task() };
+    async::task_completion_source<int> copy{ promise };
+    promise.set_value(1);
+    std::exception_ptr ignore{};
+
+    // Act
+    bool result{ copy.try_set_value(2, ignore) };
+
+    // Assert
+    REQUIRE(!result);
+}
+
+TEST_CASE("task_completion_source<T> copy set_value() throws after the original completed")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task<int> task{ promise.task() };
+    async::task_completion_source<int> copy{ promise };
+    promise.set_value(1);
+
+    // Act & Assert
+    REQUIRE_THROWS_MATCHES(copy.set_value(2), std::runtime_error,
+        Catch::Matchers::Message("The task_completion_source<T> has already been completed."));
+}
+
+TEST_CASE("task_completion_source<T> copy assignment rebinds to the other source's task")
+{
+    // Arrange
+    async::task_completion_source<int> source{};
+    async::task<int> sourceTask{ source.task() };
+    async::task_completion_source<int> target{};
+    async::task<int> originalTargetTask{ target.task() };
+    constexpr int expected{ 123 };
+
+    // Act
+    target = source;
+
+    // Assert
+    target.set_value(expected);
+    REQUIRE(!originalTargetTask.await_ready());
+    REQUIRE(sourceTask.await_resume() == expected);
+}
+
+TEST_CASE("task_completion_source<T>.try_set_value() succeeds on exactly one of two copies racing on two threads")
+{
+    for (int iteration{ 0 }; iteration < 200; ++iteration)
+    {
+        // Arrange
+        async::task_completion_source<int> promise{};
+        async::task<int> task{ promise.task() };
+        std::atomic<bool> start{ false };
+        std::atomic<int> wins{ 0 };
+        auto trySet = [&start, &wins](async::task_completion_source<int> source, int value) {
+            while (!start.load())
+            {
+                std::this_thread::yield();
+            }
+
+            std::exception_ptr ignore{};
+
+            if (source.try_set_value(value, ignore))
+            {
+                ++wins;
+            }
+        };
+
+        // Act
+        {
+            simplejthread first{ trySet, promise, 1 };
+            simplejthread second{ trySet, promise, 2 };
+            start = true;
+        }
+
+        // Assert
+        REQUIRE(wins.load() == 1);
+        REQUIRE(task.await_ready());
+    }
+}
+
+TEST_CASE("task_completion_source<T> move constructor moves the completion to the new source")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task<int> task{ promise.task() };
+    constexpr int expected{ 123 };
+
+    // Act
+    async::task_completion_source<int> moved{ std::move(promise) };
+
+    // Assert
+    moved.set_value(expected);
+    REQUIRE(task.await_resume() == expected);
+}
+
+TEST_CASE("task_completion_source<T>.set_value() throws on a moved-from source")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task_completion_source<int> moved{ std::move(promise) };
+
+    // Act & Assert
+    REQUIRE_THROWS_MATCHES(promise.set_value(1), std::runtime_error,
+        Catch::Matchers::Message("The task_completion_source<T> is empty (it was moved from)."));
+}
+
+TEST_CASE("task_completion_source<T>.set_exception() throws on a moved-from source")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task_completion_source<int> moved{ std::move(promise) };
+
+    // Act & Assert
+    REQUIRE_THROWS_MATCHES(promise.set_exception(std::make_exception_ptr(std::runtime_error{ "" })), std::runtime_error,
+        Catch::Matchers::Message("The task_completion_source<T> is empty (it was moved from)."));
+}
+
+TEST_CASE("task_completion_source<T>.try_set_value() returns false on a moved-from source")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task_completion_source<int> moved{ std::move(promise) };
+    std::exception_ptr ignore{};
+
+    // Act
+    bool result{ promise.try_set_value(1, ignore) };
+
+    // Assert
+    REQUIRE(!result);
+}
+
+TEST_CASE("task_completion_source<T>.try_set_exception() returns false on a moved-from source")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    async::task_completion_source<int> moved{ std::move(promise) };
+    std::exception_ptr ignore{};
+
+    // Act
+    bool result{ promise.try_set_exception(std::make_exception_ptr(std::runtime_error{ "" }), ignore) };
+
+    // Assert
+    REQUIRE(!result);
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler posts nothing when no coroutine is waiting")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    async::task<int> task{ promise.task() };
+
+    // Act
+    promise.set_value(123);
+
+    // Assert
+    REQUIRE(scheduler.pending() == 0);
+    REQUIRE(task.await_ready());
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler posts from set_exception() and delivers the "
+          "exception when the scheduler runs the coroutine")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    std::optional<int> value{};
+    std::exception_ptr exception{};
+    co_await_value_store_result(promise.task(), value, exception);
+    std::runtime_error expected{ "expected" };
+
+    // Act
+    promise.set_exception(std::make_exception_ptr(expected));
+
+    // Assert
+    REQUIRE(!exception);
+    REQUIRE(scheduler.pending() == 1);
+    scheduler.run_all();
+    REQUIRE_THROWS_MATCHES(rethrow(exception), std::runtime_error, Catch::Matchers::Message(expected.what()));
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler posts from set_value() on any copy")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    std::optional<int> value{};
+    std::exception_ptr exception{};
+    co_await_value_store_result(promise.task(), value, exception);
+    async::task_completion_source<int> copy{ promise };
+    constexpr int expected{ 123 };
+
+    // Act
+    copy.set_value(expected);
+
+    // Assert
+    REQUIRE(!value.has_value());
+    REQUIRE(scheduler.pending() == 1);
+    scheduler.run_all();
+    REQUIRE(value == expected);
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler leaves completionException empty when the awaiter "
+          "throws")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+        promise.task(), std::make_exception_ptr(std::runtime_error{ "" })) };
+    std::exception_ptr completionException{ std::make_exception_ptr(std::runtime_error{ "" }) };
+
+    // Act
+    bool result{ promise.try_set_value(123, completionException) };
+
+    // Assert
+    REQUIRE(result);
+    REQUIRE(!completionException);
+    REQUIRE_THROWS_AS(scheduler.run_all(), std::runtime_error);
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler doesn't throw from set_value() when the awaiter "
+          "throws")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+        promise.task(), std::make_exception_ptr(std::runtime_error{ "" })) };
+
+    // Act & Assert
+    REQUIRE_NOTHROW(promise.set_value(123));
+    REQUIRE_THROWS_AS(scheduler.run_all(), std::runtime_error);
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler leaves completionException empty when "
+          "try_set_value() is called a second time")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    async::task<int> task{ promise.task() };
+    std::exception_ptr completionException{};
+
+    if (!promise.try_set_value(123, completionException))
+    {
+        throw std::runtime_error{ "Precondition failed." };
+    }
+
+    completionException = std::make_exception_ptr(std::runtime_error{ "" });
+
+    // Act
+    bool result{ promise.try_set_value(456, completionException) };
+
+    // Assert
+    REQUIRE(!result);
+    REQUIRE(!completionException);
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler leaves completionException empty when "
+          "try_set_exception() is called a second time with completionException as its exception")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    async::task<int> task{ promise.task() };
+    std::exception_ptr completionException{};
+
+    if (!promise.try_set_value(123, completionException))
+    {
+        throw std::runtime_error{ "Precondition failed." };
+    }
+
+    completionException = std::make_exception_ptr(std::runtime_error{ "" });
+
+    // Act
+    bool result{ promise.try_set_exception(completionException, completionException) };
+
+    // Assert
+    REQUIRE(!result);
+    REQUIRE(!completionException);
+    REQUIRE(task.await_resume() == 123);
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler leaves completionException empty when "
+          "try_set_exception() is called with an empty exception_ptr")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<int> promise{ scheduler };
+    async::task<int> task{ promise.task() };
+    std::exception_ptr completionException{ std::make_exception_ptr(std::runtime_error{ "" }) };
+
+    // Act
+    bool result{ promise.try_set_exception(std::exception_ptr{}, completionException) };
+
+    // Assert
+    REQUIRE(!result);
+    REQUIRE(!completionException);
+    REQUIRE(!task.await_ready());
+}
+
+TEST_CASE("task_completion_source<T> copy set_exception() calls the unobserved exception handler once when every copy "
+          "and task is dropped")
+{
+    // Arrange
+    unobserved_exception_handler_spy spy{};
+
+    // Act
+    {
+        async::task_completion_source<int> promise{};
+        async::task_completion_source<int> copy{ promise };
+        async::task<int> task{ promise.task() };
+        copy.set_exception(std::make_exception_ptr(std::runtime_error{ "" }));
+    }
+
+    // Assert
+    REQUIRE(spy.calls() == 1);
+}
+
+TEST_CASE("task_completion_source<void> constructed with a scheduler posts from set_value()")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<void> promise{ scheduler };
+    async::event_signal done{};
+    co_await_void_finally_set_signal(promise.task(), done);
+
+    // Act
+    promise.set_value();
+
+    // Assert
+    REQUIRE(!done.is_set());
+    scheduler.run_all();
+    REQUIRE(done.is_set());
+}
+
+TEST_CASE("task_completion_source<void> constructed with a scheduler leaves completionException empty when "
+          "try_set_value() is called a second time")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<void> promise{ scheduler };
+    async::task<void> task{ promise.task() };
+    std::exception_ptr completionException{};
+
+    if (!promise.try_set_value(completionException))
+    {
+        throw std::runtime_error{ "Precondition failed." };
+    }
+
+    completionException = std::make_exception_ptr(std::runtime_error{ "" });
+
+    // Act
+    bool result{ promise.try_set_value(completionException) };
+
+    // Assert
+    REQUIRE(!result);
+    REQUIRE(!completionException);
+}
+
+TEST_CASE("task_completion_source<void> constructed with a scheduler leaves completionException empty when "
+          "try_set_exception() is called a second time with completionException as its exception")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<void> promise{ scheduler };
+    async::task<void> task{ promise.task() };
+    std::exception_ptr completionException{};
+
+    if (!promise.try_set_value(completionException))
+    {
+        throw std::runtime_error{ "Precondition failed." };
+    }
+
+    completionException = std::make_exception_ptr(std::runtime_error{ "" });
+
+    // Act
+    bool result{ promise.try_set_exception(completionException, completionException) };
+
+    // Assert
+    REQUIRE(!result);
+    REQUIRE(!completionException);
+    REQUIRE_NOTHROW(task.await_resume());
+}
+
+TEST_CASE("task_completion_source<void> constructed with a scheduler leaves completionException empty when "
+          "try_set_exception() is called with an empty exception_ptr")
+{
+    // Arrange
+    manual_scheduler scheduler{};
+    async::task_completion_source<void> promise{ scheduler };
+    async::task<void> task{ promise.task() };
+    std::exception_ptr completionException{ std::make_exception_ptr(std::runtime_error{ "" }) };
+
+    // Act
+    bool result{ promise.try_set_exception(std::exception_ptr{}, completionException) };
+
+    // Assert
+    REQUIRE(!result);
+    REQUIRE(!completionException);
+    REQUIRE(!task.await_ready());
 }

@@ -22,14 +22,17 @@ namespace async
 
         awaitable_result(awaitable_result&& other) noexcept : m_storageType{ result_union_type::unset }, m_storage{}
         {
+            // Move the source's value or exception, then end the source's object, as its destructor would have, since
+            // the source is left unset and won't destroy it.
             switch (other.m_storageType)
             {
             case result_union_type::exception:
                 new (std::addressof(m_storage.exception)) std::exception_ptr{ std::move(other.m_storage.exception) };
-                other.m_storage.exception = {};
+                other.m_storage.exception.~exception_ptr();
                 break;
             case result_union_type::value:
                 new (std::addressof(m_storage.value)) possible_reference{ std::move(other.m_storage.value) };
+                other.m_storage.value.~possible_reference();
                 break;
             case result_union_type::unset:
                 break;
@@ -85,6 +88,12 @@ namespace async
         {
             new (std::addressof(m_storage.exception)) std::exception_ptr{ exception };
             m_storageType = result_union_type::exception;
+        }
+
+        // The stored exception, or an empty exception_ptr if none is stored. Doesn't consume the result.
+        [[nodiscard]] std::exception_ptr exception() const noexcept
+        {
+            return m_storageType == result_union_type::exception ? m_storage.exception : std::exception_ptr{};
         }
 
     private:
@@ -153,6 +162,9 @@ namespace async
         constexpr void set_value() const noexcept {};
 
         void set_exception(const std::exception_ptr& exception) noexcept { m_exception = exception; }
+
+        // The stored exception, or an empty exception_ptr if none is stored. Doesn't consume the result.
+        [[nodiscard]] std::exception_ptr exception() const noexcept { return m_exception; }
 
     private:
         std::exception_ptr m_exception{};

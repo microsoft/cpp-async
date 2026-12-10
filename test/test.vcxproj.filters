@@ -30,6 +30,12 @@
     <ClCompile Include="awaitable_then_tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="incomplete_result_task.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="task_state_tests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="task_tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -39,11 +45,23 @@
     <ClCompile Include="to_future_tests.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="user_operator_co_await_task.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="task_canceled_tests.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="allocation_counter.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="allocation_counter.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="incomplete_result.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="awaitable_reference_value.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -71,6 +89,9 @@
     <ClInclude Include="awaitable_void_throws.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="manual_scheduler.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="no_default_constructor_move_only.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -81,6 +102,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="awaitable_void.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="unobserved_exception_handler_spy.h">
       <Filter>Header Files</Filter>
     </ClInclude>
   </ItemGroup>

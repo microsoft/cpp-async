@@ -167,17 +167,22 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClCompile Include="allocation_counter.cpp" />
     <ClCompile Include="atomic_acq_rel_tests.cpp" />
     <ClCompile Include="awaitable_get_tests.cpp" />
     <ClCompile Include="awaitable_result_tests.cpp" />
     <ClCompile Include="awaitable_then_tests.cpp" />
+    <ClCompile Include="incomplete_result_task.cpp" />
     <ClCompile Include="program.cpp" />
     <ClCompile Include="task_canceled_tests.cpp" />
     <ClCompile Include="task_completion_source_tests.cpp" />
+    <ClCompile Include="task_state_tests.cpp" />
     <ClCompile Include="task_tests.cpp" />
     <ClCompile Include="to_future_tests.cpp" />
+    <ClCompile Include="user_operator_co_await_task.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="allocation_counter.h" />
     <ClInclude Include="awaitable_reference_value.h" />
     <ClInclude Include="awaitable_value.h" />
     <ClInclude Include="awaitable_value_member_operator_co_await.h" />
@@ -189,8 +194,11 @@
     <ClInclude Include="awaitable_void_resume_spy.h" />
     <ClInclude Include="awaitable_void_throws.h" />
     <ClInclude Include="callback_thread.h" />
+    <ClInclude Include="incomplete_result.h" />
+    <ClInclude Include="manual_scheduler.h" />
     <ClInclude Include="no_default_constructor_move_only.h" />
     <ClInclude Include="simplejthread.h" />
+    <ClInclude Include="unobserved_exception_handler_spy.h" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <Import Project="..\vcpkg.targets" />

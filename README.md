@@ -18,7 +18,7 @@ Design choices to know before adopting it:
 * `task<T>` is copyable; copies share one result, which may be co_awaited only once.
 * Cancellation is up to the caller; see Cancellation below for patterns built on std::stop_token.
 
-Roadmap: [#33](https://github.com/microsoft/cpp-async/issues/33).
+Roadmap: [#33](https://github.com/microsoft/cpp-async/issues/33). Why the library is designed this way: [DESIGN.md](DESIGN.md).
 
 # awaitable_get()
 
@@ -120,19 +120,57 @@ task<T> supports the following return types:
 * T is a type that does not have a default constructor
 * T is a reference type
 
+T must not throw when moved. Where the library moves a task's result inside a noexcept function (storing it from
+co_return, for example), a move that throws calls std::terminate. This isn't checked at compile time, since some types
+that don't throw in practice, such as std::deque in libstdc++, don't declare a noexcept move constructor.
+
 A caller may only co_await a task<T> once, and the result of the task is moved out when returning from co_await.
 
-When working with the task<T> directly (rather than only passing it directly to co_await), a caller may cancel execution
-of any code that would resume after the task completes by destructing the task. (Destructing the task does not stop the
-task's coroutine from running, just any continuation that would run after the task's coroutine completes.) As a result,
-an exception thrown from a task will be ignored if no caller consumes the task's result. (A caller can avoid this
-behavior by consuming the task's result and handling the exception differently; for example by co_awaiting the task from
-another coroutine and calling std::terminate when it throws.)
+Destroying a task<T>, or every copy of it, doesn't stop the task's coroutine, and doesn't cancel a coroutine already
+suspended in co_await on it: that co_await holds its own reference to the task's result and resumes when the task
+completes. To cancel work, pass it a std::stop_token; see Cancellation below.
+
+If every copy of a task is destroyed before anything consumes its result, an exception thrown from the task is ignored.
+(A caller can avoid this by consuming the task's result and handling the exception differently; for example by
+co_awaiting the task from another coroutine and calling std::terminate when it throws.) To log or crash on such
+exceptions instead, set a handler; see set_unobserved_exception_handler() below.
 
 Internally, task<T> destroys the coroutine frame as soon as the coroutine completes; it does not wait until the task has
 destructed (which would only be after executing any code that will run next). Both options here involve tradeoffs; the
 alternative would avoid the need for an internal heap allocation when creating the task at the expense of keeping
 (potentially large) coroutine frame memory in use longer.
+
+A task's result is destroyed when the last copy of the task is destroyed, or, if that happens while the task's coroutine
+is still finishing (after co_return, while it destroys its locals), when the coroutine completes.
+
+By default, a coroutine awaiting a task<T> resumes inline, on whichever thread completes the task. To choose where it
+resumes instead, co_await task.resume_on(scheduler), where a scheduler is any type with a post(std::coroutine_handle<>)
+member function that arranges for the handle to be resumed later. It gives the same result, and throws the same
+exceptions, as co_await task, but always resumes the awaiting coroutine by calling scheduler.post, even if the task has
+already completed; it posts exactly once, and nothing else resumes it inline. It doesn't allocate. The awaitable keeps a
+reference to the scheduler, which must outlive the co_await and any post call in progress (the resumed coroutine may
+finish, and destroy the scheduler, before post returns). If post throws, resume_on calls std::terminate.
+
+```c++
+inline async::task<void> update_ui_async(ui_thread_scheduler& uiThread)
+{
+    std::string text{ co_await read_async().resume_on(uiThread) };
+    /* runs on the UI thread, wherever read_async completed */
+}
+```
+
+A coroutine suspended in co_await on a task<T> may be destroyed while it's suspended (for example, through its
+coroutine_handle, by a coroutine type that owns its frame), as long as nothing completes the task at the same time.
+Completing the task afterward doesn't resume the destroyed coroutine, and the task isn't consumed, so another copy of it
+can still be awaited. The same holds for co_await task.resume_on(scheduler) until the task completes. It doesn't hold:
+* once the coroutine has been posted to a scheduler (by resume_on, or by a task_completion_source constructed with a
+  scheduler), since nothing can take a posted coroutine back; the scheduler may still destroy it instead of resuming it;
+* for code that calls the task's await_suspend directly rather than using co_await; or
+* when the coroutine is destroyed on one thread while the task completes on another.
+
+While a coroutine is suspended in co_await on a task (or on task.resume_on(scheduler)), the task object it awaits may be
+reassigned, moved from or destroyed: the coroutine still gets that task's result, and destroying the coroutine is still
+safe as above.
 
 Example usage:
 ```c++
@@ -255,10 +293,34 @@ awaitable type from a function that is not itself a coroutine.
 
 The design of this type is intentionally similar to TaskCompletionSource<TResult> in .NET.
 
-Completing the task (set_value, set_exception, try_set_value or try_set_exception) resumes a coroutine awaiting it
-inline, on the completing thread, before the call returns. Resuming that coroutine throws only if its promise type
-rethrows from unhandled_exception (the coroutine types in this library never do). If resuming the awaiting coroutine
-throws:
+As for task<T>, T must not throw when moved: if moving the value passed to set_value or try_set_value into the task
+throws, std::terminate is called.
+
+A task_completion_source is copyable: copies share one completion (the same task, completed at most once, by whichever
+copy completes it first), so a callback can capture it by value. Like shared_ptr, different copies may be used on
+different threads at once. A moved-from source is empty: its set_* overloads throw std::runtime_error, its try_set_*
+overloads return false, and task() calls std::terminate.
+
+By design, completing the task (set_value, set_exception, try_set_value or try_set_exception) resumes a coroutine
+awaiting it inline, on the completing thread, before the call returns; the coroutine runs until it next suspends. That
+includes running under any lock the completing code holds. To resume the coroutine elsewhere, the awaiting coroutine can
+co_await task.resume_on(scheduler) (see task<T> above), which then posts it however the task is completed, even when
+the source was constructed with a scheduler (only resume_on's scheduler posts it then). Otherwise, the completing code
+can either copy the source out while holding the lock, unlock, and then complete the copy; or construct the source
+with a scheduler (task_completion_source<int> promise{ scheduler };), where a scheduler is any type with a
+post(std::coroutine_handle<>) member function that arranges for the handle to be resumed later. Then set_value,
+set_exception, try_set_value and try_set_exception on it and all its copies complete the task as usual, but if a
+coroutine is awaiting it, they call scheduler.post with it instead of resuming it. If no coroutine is awaiting yet, they
+post nothing, and a later co_await doesn't suspend. The source keeps a reference to the scheduler, which must outlive
+the completion and any post call in progress. (The coroutine may run, finish, and destroy the scheduler before post
+returns.) If post throws, they call std::terminate.
+
+When the awaiting coroutine is posted, set_value and set_exception never rethrow an exception from it, and the
+completionException parameter of the try_set_* overloads is left empty. A source constructed with a scheduler (and each
+of its copies) always leaves completionException empty, even when try_set_value or try_set_exception returns false
+because the task was already completed or the exception_ptr was empty. Otherwise, resuming the awaiting coroutine
+inline throws only if its promise type rethrows from unhandled_exception (the coroutine types in this library never
+do). If resuming the awaiting coroutine throws:
 - set_value and set_exception rethrow the exception.
 - The try_set_value and try_set_exception overloads that take a completionException parameter return false and set
   completionException to the exception. The task has still been completed, so false with a non-empty
@@ -269,20 +331,23 @@ A coroutine whose unhandled_exception exits by throwing stays suspended at its f
 only if something holding its coroutine handle destroys the frame, so a coroutine type that rethrows should own its
 frame (for example, destroy the frame in the destructor of the object the coroutine returns).
 
+Clang gets this case wrong (LLVM issue 61900, seen with Clang 18 at -O2 and above): destroying the frame then destroys
+again the objects that were alive at the coroutine's last suspend point. So with Clang, a coroutine that may throw out
+of unhandled_exception shouldn't keep objects with destructors alive across its last suspend point before it throws.
+
 Example usage:
 ```c++
 async::task<int> compute_async(std::thread& callbackThread)
 {
-    std::shared_ptr<async::task_completion_source<int>> promise{
-        std::make_shared<async::task_completion_source<int>>() };
-    // Capture the task_completion_source shared_ptr by value, or it will get destructed before the callbackThread runs.
-    callbackThread = std::thread{ [promise]()
+    async::task_completion_source<int> promise{};
+    // Capture a copy of the task_completion_source; copies share the same completion.
+    callbackThread = std::thread{ [promise]() mutable
         {
-            promise->set_value(123);
+            promise.set_value(123);
         }
     };
     printf("Returning the task now; will complete it later... ");
-    return promise->task();
+    return promise.task();
 }
 
 int main()
@@ -319,6 +384,37 @@ int main()
 {
     std::string text{ read_file_future().get() };
     printf("%s\n", text.c_str());
+}
+```
+
+# set_unobserved_exception_handler()
+
+By default, an exception from a task that nothing awaits is dropped. This function, declared in
+async/unobserved_exception_handler.h (included by async/task.h), sets a global handler for such exceptions, in the style
+of std::set_terminate; it returns the previous handler, and get_unobserved_exception_handler() returns the current one.
+The default handler is nullptr, which keeps the default behavior.
+
+The handler is called with the exception:
+* when the last reference to a task's result (the last copy of the task, and of its task_completion_source if any) is
+  destroyed while the result holds an exception that was never retrieved (by co_await, await_resume, awaitable_get,
+  awaitable_then or to_future), or, if the task's coroutine is still finishing then, when the coroutine completes; or
+* when a task's coroutine throws after every copy of its task has been destroyed.
+
+It runs on whichever thread drops the last reference or runs the coroutine, and is called at most once per exception.
+It must not throw (it's noexcept); it can log, or call std::terminate. The handler is stored in an inline variable, so
+on Windows each DLL or EXE that includes the header has its own handler.
+
+Example usage:
+```c++
+void crash_on_unobserved_exception(std::exception_ptr) noexcept
+{
+    std::terminate();
+}
+
+int main()
+{
+    async::set_unobserved_exception_handler(crash_on_unobserved_exception);
+    /* start tasks */
 }
 ```
 

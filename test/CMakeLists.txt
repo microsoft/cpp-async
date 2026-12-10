@@ -42,16 +42,25 @@ else()
 endif()
 
 add_executable(cpp-async-tests
+    allocation_counter.cpp
     atomic_acq_rel_tests.cpp
     awaitable_get_tests.cpp
     awaitable_result_tests.cpp
     awaitable_then_tests.cpp
+    incomplete_result_task.cpp
     program.cpp
     task_canceled_tests.cpp
     task_completion_source_tests.cpp
+    task_state_tests.cpp
     task_tests.cpp
-    to_future_tests.cpp)
+    to_future_tests.cpp
+    user_operator_co_await_task.cpp)
 target_link_libraries(cpp-async-tests PRIVATE cpp-async-test-options Catch2::Catch2)
+
+# The allocation-counting tests replace the global operator new and delete, which the sanitizer runtimes also replace.
+if(NOT CPP_ASYNC_SANITIZERS)
+    target_compile_definitions(cpp-async-tests PRIVATE CPP_ASYNC_TEST_COUNT_ALLOCATIONS)
+endif()
 add_test(NAME cpp-async-tests COMMAND cpp-async-tests)
 
 add_executable(cpp-async-terminate-tests terminate_tests.cpp)
@@ -59,7 +68,11 @@ target_link_libraries(cpp-async-terminate-tests PRIVATE cpp-async-test-options)
 
 foreach(scenario IN ITEMS
         awaitable_then_continuation_throws_after_synchronous_completion
-        awaitable_then_continuation_throws_after_asynchronous_completion)
+        awaitable_then_continuation_throws_after_asynchronous_completion
+        task_completion_source_constructor_scheduler_post_throws
+        task_completion_source_task_on_moved_from_source
+        task_resume_on_post_throws_when_task_completes
+        task_resume_on_post_throws_when_task_already_completed)
     add_test(NAME terminate.${scenario} COMMAND cpp-async-terminate-tests ${scenario})
 endforeach()
 
