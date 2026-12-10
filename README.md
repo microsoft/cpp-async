@@ -120,6 +120,10 @@ task<T> supports the following return types:
 * T is a type that does not have a default constructor
 * T is a reference type
 
+T must not throw when moved. Where the library moves a task's result inside a noexcept function (storing it from
+co_return, for example), a move that throws calls std::terminate. This isn't checked at compile time, since some types
+that don't throw in practice, such as std::deque in libstdc++, don't declare a noexcept move constructor.
+
 A caller may only co_await a task<T> once, and the result of the task is moved out when returning from co_await.
 
 Destroying a task<T>, or every copy of it, doesn't stop the task's coroutine, and doesn't cancel a coroutine already
@@ -288,6 +292,9 @@ This type controls a task and allows it to be returned and completed separately.
 awaitable type from a function that is not itself a coroutine.
 
 The design of this type is intentionally similar to TaskCompletionSource<TResult> in .NET.
+
+As for task<T>, T must not throw when moved: if moving the value passed to set_value or try_set_value into the task
+throws, std::terminate is called.
 
 A task_completion_source is copyable: copies share one completion (the same task, completed at most once, by whichever
 copy completes it first), so a callback can capture it by value. Like shared_ptr, different copies may be used on
