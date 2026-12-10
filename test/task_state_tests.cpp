@@ -22,6 +22,7 @@
 #include "allocation_counter.h"
 #include "incomplete_result.h"
 #include "manual_scheduler.h"
+#include "unobserved_exception_handler_spy.h"
 
 struct incomplete_result final
 {
@@ -653,5 +654,154 @@ TEST_CASE("task_completion_source<T> state stays consistent when setters race wa
                     extra.reset();
                 } });
         }
+    }
+}
+
+namespace
+{
+    void throw_runtime_error_if(bool condition)
+    {
+        if (condition)
+        {
+            throw std::runtime_error{ "expected" };
+        }
+    }
+
+    async::task<int> throw_after_suspend_into(std::coroutine_handle<>* handle)
+    {
+        co_await suspend_into{ handle };
+        throw_runtime_error_if(true);
+        co_return 0;
+    }
+
+    // Counts the coroutines posted to it, and holds the last one for the test to resume.
+    struct counting_scheduler final
+    {
+        std::atomic<int> posts{ 0 };
+        std::atomic<void*> posted{ nullptr };
+
+        void post(std::coroutine_handle<> handle) noexcept
+        {
+            posted.store(handle.address(), std::memory_order_release);
+            posts.fetch_add(1, std::memory_order_acq_rel);
+        }
+    };
+}
+
+TEST_CASE("task<T> reports an unobserved exception exactly once when it races dropping the last task (stress)")
+{
+    racing_threads three{ 3 };
+    unobserved_exception_handler_spy spy{};
+
+    for (int iteration{}; iteration < raceIterations; ++iteration)
+    {
+        const unsigned seed{ static_cast<unsigned>(iteration) * 2654435761u };
+
+        // The coroutine throws on one thread while two threads drop the task's two copies.
+        {
+            std::coroutine_handle<> handle{};
+            std::optional<async::task<int>> first{ throw_after_suspend_into(&handle) };
+            std::optional<async::task<int>> second{ *first };
+            const int callsBefore{ spy.calls() };
+            three.race({ [&] {
+                            jitter(seed);
+                            handle.resume();
+                        },
+                [&] {
+                    jitter(seed >> 3);
+                    first.reset();
+                },
+                [&] {
+                    jitter(seed >> 6);
+                    second.reset();
+                } });
+            REQUIRE(spy.calls() == callsBefore + 1);
+        }
+
+        // set_exception on one thread while two threads drop the last task and the last source.
+        {
+            std::optional<async::task_completion_source<int>> promise{ std::in_place };
+            async::task_completion_source<int> setter{ *promise };
+            std::optional<async::task<int>> task{ promise->task() };
+            const int callsBefore{ spy.calls() };
+            three.race({ [&] {
+                            jitter(seed);
+                            setter.set_exception(std::make_exception_ptr(std::runtime_error{ "expected" }));
+                            async::task_completion_source<int> dropped{ std::move(setter) };
+                        },
+                [&] {
+                    jitter(seed >> 3);
+                    task.reset();
+                },
+                [&] {
+                    jitter(seed >> 6);
+                    promise.reset();
+                } });
+            REQUIRE(spy.calls() == callsBefore + 1);
+        }
+
+        // set_exception races awaitable_get, which observes it, so nothing is reported.
+        {
+            async::task_completion_source<int> promise{};
+            std::optional<async::task<int>> task{ promise.task() };
+            std::optional<async::task<int>> extra{ *task };
+            const int callsBefore{ spy.calls() };
+            three.race({ [&] {
+                            jitter(seed);
+                            promise.set_exception(std::make_exception_ptr(std::runtime_error{ "expected" }));
+                        },
+                [&] {
+                    jitter(seed >> 3);
+                    REQUIRE_THROWS_AS(async::awaitable_get(*task), std::runtime_error);
+                    task.reset();
+                },
+                [&] {
+                    jitter(seed >> 6);
+                    extra.reset();
+                } });
+            REQUIRE(spy.calls() == callsBefore);
+        }
+    }
+}
+
+TEST_CASE("task_completion_source<T> constructed with a scheduler posts at most once when completion races co_await "
+          "(stress)")
+{
+    racing_threads three{ 3 };
+
+    for (int iteration{}; iteration < raceIterations; ++iteration)
+    {
+        const unsigned seed{ static_cast<unsigned>(iteration) * 2654435761u };
+        counting_scheduler scheduler{};
+        std::optional<async::task_completion_source<int>> promise{ std::in_place, scheduler };
+        async::task_completion_source<int> setter{ *promise };
+        async::task<int> task{ promise->task() };
+        std::optional<async::task<int>> consumer{};
+        three.race({ [&] {
+                        jitter(seed);
+                        std::exception_ptr completionException{};
+                        REQUIRE(setter.try_set_value(iteration, completionException));
+                        REQUIRE(!completionException);
+                    },
+            [&] {
+                jitter(seed >> 3);
+                consumer.emplace(value_co_await(std::move(task)));
+            },
+            [&] {
+                jitter(seed >> 6);
+                promise.reset();
+            } });
+
+        const int posts{ scheduler.posts.load(std::memory_order_acquire) };
+        REQUIRE(posts <= 1);
+
+        if (posts == 1)
+        {
+            REQUIRE(!consumer->await_ready());
+            void* const posted{ scheduler.posted.load(std::memory_order_acquire) };
+            std::thread{ [posted] { std::coroutine_handle<>::from_address(posted).resume(); } }.join();
+        }
+
+        REQUIRE(async::awaitable_get(*consumer) == iteration);
     }
 }
