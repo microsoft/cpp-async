@@ -20,6 +20,10 @@ jobs:
           - name: GCC 13
             os: ubuntu-24.04
             cxx: g++-13
+          - name: GCC 14 Release
+            os: ubuntu-24.04
+            cxx: g++-14
+            config: Release
           - name: GCC 14 ASan+UBSan
             os: ubuntu-24.04
             cxx: g++-14
@@ -39,6 +43,15 @@ jobs:
             os: ubuntu-24.04
             cxx: clang++-18
             sanitizers: thread
+          - name: Clang 18 Release
+            os: ubuntu-24.04
+            cxx: clang++-18
+            config: Release
+          - name: Clang 18 TSan Release
+            os: ubuntu-24.04
+            cxx: clang++-18
+            sanitizers: thread
+            config: RelWithDebInfo
           - name: Apple Clang
             os: macos-latest
             cxx: clang++
@@ -48,6 +61,16 @@ jobs:
             sanitizers: address;undefined
           - name: MSVC C++20
             os: windows-latest
+          - name: MSVC C++20 Release
+            os: windows-latest
+            config: Release
+          - name: MSVC C++20 x86
+            os: windows-latest
+            arch: Win32
+          - name: MSVC C++20 x86 Release
+            os: windows-latest
+            arch: Win32
+            config: Release
           - name: MSVC C++17 /await:strict
             os: windows-latest
             std: 17
@@ -66,20 +89,21 @@ jobs:
       - name: Configure
         shell: bash
         run: >
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=${{ matrix.config || 'Debug' }}
           ${{ matrix.cxx && format('-DCMAKE_CXX_COMPILER={0}', matrix.cxx) || '' }}
           ${{ matrix.std && format('-DCMAKE_CXX_STANDARD={0}', matrix.std) || '' }}
           ${{ matrix.toolset && format('-T {0}', matrix.toolset) || '' }}
+          ${{ matrix.arch && format('-A {0}', matrix.arch) || '' }}
           "-DCPP_ASYNC_SANITIZERS=${{ matrix.sanitizers }}"
 
       - name: Compile each header on its own
-        run: cmake --build build --config Debug --target cpp-async-header-check
+        run: cmake --build build --config ${{ matrix.config || 'Debug' }} --target cpp-async-header-check
 
       - name: Build tests
-        run: cmake --build build --config Debug --parallel
+        run: cmake --build build --config ${{ matrix.config || 'Debug' }} --parallel
 
       - name: Test
-        run: ctest --test-dir build -C Debug --output-on-failure
+        run: ctest --test-dir build -C ${{ matrix.config || 'Debug' }} --output-on-failure
         env:
           ASAN_OPTIONS: detect_stack_use_after_return=1
           UBSAN_OPTIONS: print_stacktrace=1
