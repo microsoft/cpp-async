@@ -231,21 +231,74 @@ namespace
         std::coroutine_handle<promise_type> m_handle;
     };
 
+    // Counts destructions of a local that the co_await_*_propagates_unhandled_exception coroutines below keep across
+    // their co_await, to check that each is destroyed once.
+    int g_awaitingLocalDestructions{};
+
+    struct count_destruction final
+    {
+        count_destruction() noexcept = default;
+
+        count_destruction(const count_destruction&) = delete;
+        count_destruction& operator=(const count_destruction&) = delete;
+
+        ~count_destruction() { ++g_awaitingLocalDestructions; }
+    };
+
+    // Read through a volatile, so the compiler can't see that suspend_and_resume never suspends.
+    volatile bool g_suspendAndResumeSuspends{ false };
+
+    // A suspend point that continues at once. Clang (LLVM issue 61900, seen with Clang 18 at -O2 and above) doesn't
+    // record the final suspend point when unhandled_exception throws, so destroying the coroutine afterward runs the
+    // cleanup for its last suspend point, destroying again every object that was live there. So the coroutines below
+    // end the scope of their locals and then pass this suspend point, with nothing live, before they throw. (If the
+    // compiler could see that it never suspends, it could drop the suspend point.)
+    struct suspend_and_resume final
+    {
+        [[nodiscard]] constexpr bool await_ready() const noexcept { return false; }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<>) const noexcept { return g_suspendAndResumeSuspends; }
+
+        constexpr void await_resume() const noexcept {}
+    };
+
     propagates_unhandled_exception_task co_await_void_propagates_unhandled_exception(
         async::task<void>&& awaitable, std::exception_ptr exception)
     {
-        async::task<void> capturedAwaitable{ std::move(awaitable) };
-
-        try
         {
-            co_await std::move(capturedAwaitable);
-        }
-        catch (...)
-        {
+            count_destruction counted{};
+            async::task<void> capturedAwaitable{ std::move(awaitable) };
+
+            try
+            {
+                co_await std::move(capturedAwaitable);
+            }
+            catch (...)
+            {
+            }
         }
 
+        co_await suspend_and_resume{};
         std::rethrow_exception(exception);
     }
+}
+
+TEST_CASE("task_completion_source<void> awaiter whose unhandled_exception throws destroys its locals once")
+{
+    // Arrange
+    async::task_completion_source<void> promise{};
+    const int destructionsBefore{ g_awaitingLocalDestructions };
+
+    // Act
+    {
+        propagates_unhandled_exception_task awaiter{ co_await_void_propagates_unhandled_exception(
+            promise.task(), std::make_exception_ptr(std::runtime_error{ "" })) };
+        std::exception_ptr ignore{};
+        std::ignore = promise.try_set_value(ignore);
+    }
+
+    // Assert
+    REQUIRE(g_awaitingLocalDestructions == destructionsBefore + 1);
 }
 
 TEST_CASE("task_completion_source<void>.try_set_value() returns false when completion unhandled_exception throws")
@@ -928,18 +981,40 @@ namespace
     propagates_unhandled_exception_task co_await_value_propagates_unhandled_exception(
         async::task<int>&& awaitable, std::exception_ptr exception)
     {
-        async::task<int> capturedAwaitable{ std::move(awaitable) };
-
-        try
         {
-            std::ignore = co_await std::move(capturedAwaitable);
-        }
-        catch (...)
-        {
+            count_destruction counted{};
+            async::task<int> capturedAwaitable{ std::move(awaitable) };
+
+            try
+            {
+                std::ignore = co_await std::move(capturedAwaitable);
+            }
+            catch (...)
+            {
+            }
         }
 
+        co_await suspend_and_resume{};
         std::rethrow_exception(exception);
     }
+}
+
+TEST_CASE("task_completion_source<T> awaiter whose unhandled_exception throws destroys its locals once")
+{
+    // Arrange
+    async::task_completion_source<int> promise{};
+    const int destructionsBefore{ g_awaitingLocalDestructions };
+
+    // Act
+    {
+        propagates_unhandled_exception_task awaiter{ co_await_value_propagates_unhandled_exception(
+            promise.task(), std::make_exception_ptr(std::runtime_error{ "" })) };
+        std::exception_ptr ignore{};
+        std::ignore = promise.try_set_value(123, ignore);
+    }
+
+    // Assert
+    REQUIRE(g_awaitingLocalDestructions == destructionsBefore + 1);
 }
 
 TEST_CASE("task_completion_source<T>.try_set_value() returns false when completion unhandled_exception throws")

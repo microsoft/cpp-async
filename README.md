@@ -269,6 +269,10 @@ A coroutine whose unhandled_exception exits by throwing stays suspended at its f
 only if something holding its coroutine handle destroys the frame, so a coroutine type that rethrows should own its
 frame (for example, destroy the frame in the destructor of the object the coroutine returns).
 
+Clang gets this case wrong (LLVM issue 61900, seen with Clang 18 at -O2 and above): destroying the frame then destroys
+again the objects that were alive at the coroutine's last suspend point. So with Clang, a coroutine that may throw out
+of unhandled_exception shouldn't keep objects with destructors alive across its last suspend point before it throws.
+
 Example usage:
 ```c++
 async::task<int> compute_async(std::thread& callbackThread)
