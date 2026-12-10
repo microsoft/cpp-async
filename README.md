@@ -18,7 +18,7 @@ Design choices to know before adopting it:
 * `task<T>` is copyable; copies share one result, which may be co_awaited only once.
 * Cancellation is up to the caller; see Cancellation below for patterns built on std::stop_token.
 
-Roadmap: [#33](https://github.com/microsoft/cpp-async/issues/33).
+Roadmap: [#33](https://github.com/microsoft/cpp-async/issues/33). Why the library is designed this way: [DESIGN.md](DESIGN.md).
 
 # awaitable_get()
 
